@@ -176,3 +176,57 @@ async fn test_autonomous_qa_engine_isolated_execution_and_recovery() {
     let _ = fs::remove_file(format!("{}-shm", test_qa_db));
 }
 
+#[test]
+fn test_docker_nginx_proxy_configuration() {
+    use std::path::Path;
+
+    let nginx_path = if Path::new("../frontend/nginx.conf").exists() {
+        "../frontend/nginx.conf"
+    } else {
+        "frontend/nginx.conf"
+    };
+    let frontend_dockerfile_path = if Path::new("../frontend/Dockerfile").exists() {
+        "../frontend/Dockerfile"
+    } else {
+        "frontend/Dockerfile"
+    };
+    let backend_dockerfile_path = if Path::new("../backend/Dockerfile").exists() {
+        "../backend/Dockerfile"
+    } else {
+        "backend/Dockerfile"
+    };
+
+    let nginx_conf = std::fs::read_to_string(nginx_path).expect("frontend/nginx.conf should exist");
+    assert!(
+        nginx_conf.contains("location /api/"),
+        "nginx.conf must proxy /api/ to backend"
+    );
+    assert!(
+        nginx_conf.contains("proxy_pass http://backend:8240"),
+        "nginx.conf must target http://backend:8240"
+    );
+    assert!(
+        nginx_conf.contains("proxy_buffering off"),
+        "nginx.conf must disable buffering for SSE streaming"
+    );
+    assert!(
+        nginx_conf.contains("try_files $uri $uri/ /index.html"),
+        "nginx.conf must support SPA client routing"
+    );
+
+    let fe_dockerfile =
+        std::fs::read_to_string(frontend_dockerfile_path).expect("frontend/Dockerfile should exist");
+    assert!(
+        fe_dockerfile.contains("COPY frontend/nginx.conf"),
+        "frontend/Dockerfile must install frontend/nginx.conf"
+    );
+
+    let be_dockerfile =
+        std::fs::read_to_string(backend_dockerfile_path).expect("backend/Dockerfile should exist");
+    assert!(
+        be_dockerfile.contains("qa_oracles.py") && be_dockerfile.contains("python3"),
+        "backend/Dockerfile must provision Python runtime and qa_oracles.py for Docker QA audits"
+    );
+}
+
+

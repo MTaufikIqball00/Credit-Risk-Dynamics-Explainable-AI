@@ -1,4 +1,5 @@
 import numpy as np
+import pandas as pd
 from typing import Dict, Any, Tuple, Optional
 import lightgbm as lgb
 import xgboost as xgb
@@ -35,6 +36,15 @@ FEATURE_NAMES = [
     "transaction_frequency",
     "data_completeness_score",
 ]
+
+
+def to_feature_df(X: Any) -> pd.DataFrame:
+    if isinstance(X, pd.DataFrame):
+        return X[FEATURE_NAMES].astype(float)
+    arr = np.asarray(X, dtype=float)
+    if arr.ndim == 1:
+        arr = arr.reshape(1, -1)
+    return pd.DataFrame(arr, columns=FEATURE_NAMES)
 
 
 class ModelTrainer:
@@ -129,6 +139,8 @@ class ModelTrainer:
     ) -> Tuple[Any, Dict[str, Any]]:
         hp = hyperparameters or {}
         X_train, X_test, y_train, y_test = self._split_train_eval(X, y, random_state)
+        X_train_df = to_feature_df(X_train)
+        X_test_df = to_feature_df(X_test)
 
         clf = lgb.LGBMClassifier(
             learning_rate=float(hp.get("learning_rate", 0.05)),
@@ -138,8 +150,8 @@ class ModelTrainer:
             random_state=random_state,
             verbose=-1,
         )
-        clf.fit(X_train, y_train)
-        metrics = self._evaluate(clf, X_test, y_test, len(X_train))
+        clf.fit(X_train_df, y_train)
+        metrics = self._evaluate(clf, X_test_df, y_test, len(X_train_df))
         saved_path = self._save_artifact(clf, "lightgbm_latest.joblib", artifact_path)
         metrics["artifact_path"] = saved_path
 
@@ -158,6 +170,8 @@ class ModelTrainer:
     ) -> Tuple[Any, Dict[str, Any]]:
         hp = hyperparameters or {}
         X_train, X_test, y_train, y_test = self._split_train_eval(X, y, random_state)
+        X_train_df = to_feature_df(X_train)
+        X_test_df = to_feature_df(X_test)
 
         clf = xgb.XGBClassifier(
             learning_rate=float(hp.get("learning_rate", 0.05)),
@@ -167,8 +181,8 @@ class ModelTrainer:
             random_state=random_state,
             eval_metric="logloss",
         )
-        clf.fit(X_train, y_train)
-        metrics = self._evaluate(clf, X_test, y_test, len(X_train))
+        clf.fit(X_train_df, y_train)
+        metrics = self._evaluate(clf, X_test_df, y_test, len(X_train_df))
         saved_path = self._save_artifact(clf, "xgboost_latest.joblib", artifact_path)
         metrics["artifact_path"] = saved_path
 
@@ -187,6 +201,8 @@ class ModelTrainer:
     ) -> Tuple[Any, Dict[str, Any]]:
         hp = hyperparameters or {}
         X_train, X_test, y_train, y_test = self._split_train_eval(X, y, random_state)
+        X_train_df = to_feature_df(X_train)
+        X_test_df = to_feature_df(X_test)
 
         clf = Pipeline(
             [
@@ -201,8 +217,8 @@ class ModelTrainer:
                 ),
             ]
         )
-        clf.fit(X_train, y_train)
-        metrics = self._evaluate(clf, X_test, y_test, len(X_train))
+        clf.fit(X_train_df, y_train)
+        metrics = self._evaluate(clf, X_test_df, y_test, len(X_train_df))
         saved_path = self._save_artifact(clf, "baseline_logreg_latest.joblib", artifact_path)
         metrics["artifact_path"] = saved_path
 
@@ -212,9 +228,10 @@ class ModelTrainer:
         return clf, metrics
 
     def _evaluate(
-        self, model: Any, X_eval: np.ndarray, y_eval: np.ndarray, train_samples: int
+        self, model: Any, X_eval: Any, y_eval: np.ndarray, train_samples: int
     ) -> Dict[str, Any]:
-        probs = model.predict_proba(X_eval)[:, 1]
+        X_eval_df = to_feature_df(X_eval)
+        probs = model.predict_proba(X_eval_df)[:, 1]
         preds = (probs >= 0.35).astype(int)
 
         roc = roc_auc_score(y_eval, probs) if len(np.unique(y_eval)) > 1 else 0.5
