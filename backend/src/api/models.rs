@@ -1,3 +1,4 @@
+use crate::api::rbac::require_role;
 use crate::api::system::AppState;
 use crate::domain::{
     BankTransaction, ModelEvaluationItem, ModelRegistryItem, ModelVersionItem, SyntheticCustomer,
@@ -5,7 +6,7 @@ use crate::domain::{
 };
 use crate::features::FeatureCalculator;
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::Json;
 use chrono::{DateTime, Duration, Utc};
@@ -650,7 +651,13 @@ pub async fn train_model(
 pub async fn activate_model_version(
     Path(version_or_algo): Path<String>,
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let actor_role = require_role(
+        &headers,
+        &["Model Validator"],
+        "promote active Champion model version",
+    )?;
     let row: Option<(String, String, String, String, String)> = sqlx::query_as(
         r#"
         SELECT v.id, v.model_id, m.algorithm, v.version_tag, v.artifact_path
@@ -763,7 +770,7 @@ pub async fn activate_model_version(
     sqlx::query(
         r#"
         INSERT INTO audit_logs (id, action_type, entity_name, entity_id, details, actor, timestamp)
-        VALUES (?, 'MODEL_PROMOTED', 'model_versions', ?, ?, 'MODEL_GOVERNANCE', ?)
+        VALUES (?, 'MODEL_PROMOTED', 'model_versions', ?, ?, ?, ?)
         "#,
     )
     .bind(audit_id)
@@ -774,10 +781,12 @@ pub async fn activate_model_version(
             "model_id": model_id,
             "algorithm": algo,
             "version_tag": version_tag,
-            "artifact_path": artifact_path
+            "artifact_path": artifact_path,
+            "authorized_role": actor_role
         })
         .to_string(),
     )
+    .bind(&actor_role)
     .bind(&now)
     .execute(&state.pool)
     .await

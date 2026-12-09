@@ -301,11 +301,13 @@ class ModelTrainer:
         X_train_df = to_feature_df(X_train)
         X_test_df = to_feature_df(X_test)
 
+        adaptive_min_child = max(2, min(15, max(2, len(X_train_df) // 6)))
         clf = lgb.LGBMClassifier(
             learning_rate=float(hp.get("learning_rate", 0.05)),
             n_estimators=int(hp.get("n_estimators", 100)),
             max_depth=int(hp.get("max_depth", 4)),
             num_leaves=int(hp.get("num_leaves", 20)),
+            min_child_samples=int(hp.get("min_child_samples", adaptive_min_child)),
             random_state=random_state,
             verbose=-1,
         )

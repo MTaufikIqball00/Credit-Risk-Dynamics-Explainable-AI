@@ -296,10 +296,11 @@ async fn test_oot_training_champion_promotion_and_append_only_monitoring() {
         "TEMPORAL_OUT_OF_TIME_M1_4_VS_M5_6"
     );
 
-    // 3. Promote XGBoost as active Champion
+    // 3. Promote XGBoost as active Champion (requires Model Validator RBAC header)
     let act_req = Request::builder()
         .method("POST")
         .uri(format!("/api/models/{}/activate", xgb_ver_id))
+        .header("x-research-role", "Model Validator")
         .body(Body::empty())
         .unwrap();
     let Ok(act_resp) = api::build_router(state.clone()).oneshot(act_req).await;
@@ -508,6 +509,164 @@ async fn test_ecl_stress_conformal_fairness_and_honest_nlp() {
     let _ = fs::remove_file(format!("{}-wal", test_db));
     let _ = fs::remove_file(format!("{}-shm", test_db));
 }
+
+#[tokio::test]
+async fn test_rbac_governance_and_qa_sse_stream() {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use credit_risk_backend::api;
+    use credit_risk_backend::api::system::AppState;
+    use credit_risk_backend::config::AppConfig;
+    use credit_risk_backend::db;
+    use credit_risk_backend::ml_client::MlClient;
+    use credit_risk_backend::qa::QaEngine;
+    use serde_json::json;
+    use std::fs;
+    use std::sync::Arc;
+    use tower::ServiceExt;
+
+    let _ = fs::create_dir_all("data/qa_temp");
+    let test_db = format!("data/qa_temp/test_rbac_{}.db", uuid::Uuid::new_v4());
+    let test_qa_db = format!("data/qa_temp/test_rbac_qa_{}.db", uuid::Uuid::new_v4());
+    let db_url = format!("sqlite://{}?mode=rwc", test_db);
+    let qa_url = format!("sqlite://{}?mode=rwc", test_qa_db);
+
+    let pool = db::init_pool(&db_url).await.expect("init test pool");
+    let qa_engine = QaEngine::init(&qa_url, "http://127.0.0.1:19999".to_string())
+        .await
+        .expect("init qa engine");
+
+    let mut cfg = AppConfig::load();
+    cfg.database_url = db_url.clone();
+    let state = Arc::new(AppState {
+        pool: pool.clone(),
+        config: cfg,
+        ml_client: MlClient::new("http://127.0.0.1:19999".to_string()),
+        qa_engine: Some(qa_engine.clone()),
+    });
+
+    // Seed dataset & evaluate one customer
+    let gen_req = Request::builder()
+        .method("POST")
+        .uri("/api/generator/generate")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({"profile_type": "small", "customer_count": 8, "random_seed": 11, "name": "RBAC-DS"})
+                .to_string(),
+        ))
+        .unwrap();
+    let Ok(gen_resp) = api::build_router(state.clone()).oneshot(gen_req).await;
+    assert_eq!(gen_resp.status(), StatusCode::OK);
+
+    let cust_id: (String,) = sqlx::query_as("SELECT id FROM synthetic_customers LIMIT 1")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let eval_req = Request::builder()
+        .method("POST")
+        .uri(format!("/api/assessments/evaluate/{}", cust_id.0))
+        .body(Body::empty())
+        .unwrap();
+    let Ok(eval_resp) = api::build_router(state.clone()).oneshot(eval_req).await;
+    let eval_bytes = axum::body::to_bytes(eval_resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let eval_json: serde_json::Value = serde_json::from_slice(&eval_bytes).unwrap();
+    let ass_id = eval_json["assessment_id"].as_str().unwrap().to_string();
+
+    // 1. Champion activation: forbidden for Senior Underwriter, allowed for Model Validator
+    let forb_act = Request::builder()
+        .method("POST")
+        .uri("/api/models/XGBoost/activate")
+        .header("x-research-role", "Senior Underwriter")
+        .body(Body::empty())
+        .unwrap();
+    let Ok(forb_act_resp) = api::build_router(state.clone()).oneshot(forb_act).await;
+    assert_eq!(forb_act_resp.status(), StatusCode::FORBIDDEN);
+
+    let ok_act = Request::builder()
+        .method("POST")
+        .uri("/api/models/XGBoost/activate")
+        .header("x-research-role", "Model Validator")
+        .body(Body::empty())
+        .unwrap();
+    let Ok(ok_act_resp) = api::build_router(state.clone()).oneshot(ok_act).await;
+    assert_eq!(ok_act_resp.status(), StatusCode::OK);
+
+    // 2. Assessment OVERRIDE: forbidden for Model Validator, allowed for Senior Underwriter
+    let ov_body = json!({
+        "reviewer_role": "Senior Risk Underwriter",
+        "action": "OVERRIDE",
+        "override_decision": "APPROVE_SUPPORTED",
+        "justification": "Documented collateral override"
+    })
+    .to_string();
+    let forb_ov = Request::builder()
+        .method("POST")
+        .uri(format!("/api/assessments/{}/review", ass_id))
+        .header("content-type", "application/json")
+        .header("x-research-role", "Model Validator")
+        .body(Body::from(ov_body.clone()))
+        .unwrap();
+    let Ok(forb_ov_resp) = api::build_router(state.clone()).oneshot(forb_ov).await;
+    assert_eq!(forb_ov_resp.status(), StatusCode::FORBIDDEN);
+
+    let ok_ov = Request::builder()
+        .method("POST")
+        .uri(format!("/api/assessments/{}/review", ass_id))
+        .header("content-type", "application/json")
+        .header("x-research-role", "Senior Underwriter")
+        .body(Body::from(ov_body))
+        .unwrap();
+    let Ok(ok_ov_resp) = api::build_router(state.clone()).oneshot(ok_ov).await;
+    assert_eq!(ok_ov_resp.status(), StatusCode::OK);
+
+    // 3. QA Remediation approval: forbidden for Senior Underwriter, allowed for QA Auditor
+    let rem_body = json!({"action": "APPROVE", "rationale": "Empirical patch verified"}).to_string();
+    let forb_rem = Request::builder()
+        .method("POST")
+        .uri("/api/qa/findings/dummy-finding/remediation")
+        .header("content-type", "application/json")
+        .header("x-research-role", "Senior Underwriter")
+        .body(Body::from(rem_body.clone()))
+        .unwrap();
+    let Ok(forb_rem_resp) = api::build_router(state.clone()).oneshot(forb_rem).await;
+    assert_eq!(forb_rem_resp.status(), StatusCode::FORBIDDEN);
+
+    let ok_rem = Request::builder()
+        .method("POST")
+        .uri("/api/qa/findings/dummy-finding/remediation")
+        .header("content-type", "application/json")
+        .header("x-research-role", "QA Auditor")
+        .body(Body::from(rem_body))
+        .unwrap();
+    let Ok(ok_rem_resp) = api::build_router(state.clone()).oneshot(ok_rem).await;
+    assert_eq!(ok_rem_resp.status(), StatusCode::OK);
+
+    // 4. QA SSE events endpoint returns 200 text/event-stream
+    let sse_req = Request::builder()
+        .method("GET")
+        .uri("/api/qa/events")
+        .body(Body::empty())
+        .unwrap();
+    let Ok(sse_resp) = api::build_router(state.clone()).oneshot(sse_req).await;
+    assert_eq!(sse_resp.status(), StatusCode::OK);
+    let ctype = sse_resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(ctype.contains("text/event-stream"));
+
+    qa_engine.qa_pool.close().await;
+    pool.close().await;
+    for f in [&test_db, &test_qa_db] {
+        let _ = fs::remove_file(f);
+        let _ = fs::remove_file(format!("{}-wal", f));
+        let _ = fs::remove_file(format!("{}-shm", f));
+    }
+}
+
 
 
 

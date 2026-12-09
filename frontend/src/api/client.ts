@@ -22,6 +22,51 @@ const envApiUrl = (import.meta as any).env?.VITE_API_URL;
 const envShowcaseFlag = (import.meta as any).env?.VITE_SHOWCASE_MODE;
 const BASE_URL = envApiUrl ? `${envApiUrl}/api` : '/api';
 
+export type ResearchRole = 'Senior Underwriter' | 'Model Validator' | 'QA Auditor';
+const ROLE_STORAGE_KEY = 'credit_risk_research_role';
+
+let activeRole: ResearchRole = (() => {
+  try {
+    const saved = window.localStorage?.getItem(ROLE_STORAGE_KEY);
+    if (
+      saved === 'Senior Underwriter' ||
+      saved === 'Model Validator' ||
+      saved === 'QA Auditor'
+    ) {
+      return saved;
+    }
+  } catch {
+    // ignore storage access issues
+  }
+  return 'Senior Underwriter';
+})();
+
+const roleListeners = new Set<(role: ResearchRole) => void>();
+
+export function getActiveRole(): ResearchRole {
+  return activeRole;
+}
+
+export function setActiveRole(next: ResearchRole): void {
+  if (activeRole !== next) {
+    activeRole = next;
+    try {
+      window.localStorage?.setItem(ROLE_STORAGE_KEY, next);
+    } catch {
+      // ignore
+    }
+    roleListeners.forEach((fn) => fn(next));
+  }
+}
+
+export function subscribeActiveRole(listener: (role: ResearchRole) => void): () => void {
+  roleListeners.add(listener);
+  listener(activeRole);
+  return () => {
+    roleListeners.delete(listener);
+  };
+}
+
 export type ConnectionMode = 'probing' | 'live' | 'showcase';
 
 let connectionMode: ConnectionMode =
@@ -642,6 +687,14 @@ export function handleMockFallback(endpoint: string, options?: RequestInit): any
 
   // 6. Models
   if (endpoint.match(/^\/models\/[^/]+\/activate/) && method === 'POST') {
+    if (activeRole !== 'Model Validator') {
+      throw new Error(
+        JSON.stringify({
+          error: 'RBAC_FORBIDDEN',
+          message: `Role '${activeRole}' cannot promote Champion model. Switch role to 'Model Validator'.`,
+        })
+      );
+    }
     const rawKey = decodeURIComponent(endpoint.split('/')[2] || '');
     const target =
       showcaseState.modelsComparison.find(
@@ -823,6 +876,8 @@ export function handleMockFallback(endpoint: string, options?: RequestInit): any
       risk_category: scored.risk_category,
       recommendation: scored.recommendation,
       uncertainty_score: scored.uncertainty_score,
+      pd_interval_low: scored.pd_interval_low,
+      pd_interval_high: scored.pd_interval_high,
       data_completeness: scored.data_completeness,
       review_status: 'PENDING_REVIEW',
       assessed_at: nowIso,
@@ -835,6 +890,9 @@ export function handleMockFallback(endpoint: string, options?: RequestInit): any
       customer_id: customer.id,
       model_version: 'LightGBM-Research-v2.0',
       probability_of_default: scored.probability_of_default,
+      pd_interval_low: scored.pd_interval_low,
+      pd_interval_high: scored.pd_interval_high,
+      uncertainty_score: scored.uncertainty_score,
       risk_category: scored.risk_category,
       recommendation: scored.recommendation,
       base_value: scored.base_value,
@@ -883,6 +941,8 @@ export function handleMockFallback(endpoint: string, options?: RequestInit): any
         risk_category: scored.risk_category,
         recommendation: scored.recommendation,
         uncertainty_score: scored.uncertainty_score,
+        pd_interval_low: scored.pd_interval_low,
+        pd_interval_high: scored.pd_interval_high,
         data_completeness: scored.data_completeness,
         model_version: 'LightGBM-Research-v2.0',
         assessed_at: nowIso,
@@ -893,6 +953,14 @@ export function handleMockFallback(endpoint: string, options?: RequestInit): any
   if (endpoint.includes('/review') && method === 'POST') {
     const assessmentId = endpoint.split('/')[2];
     const action = body.action || 'CONFIRM';
+    if (String(action).toUpperCase() === 'OVERRIDE' && activeRole !== 'Senior Underwriter') {
+      throw new Error(
+        JSON.stringify({
+          error: 'RBAC_FORBIDDEN',
+          message: `Role '${activeRole}' cannot override model recommendations. Switch role to 'Senior Underwriter'.`,
+        })
+      );
+    }
     const newStatus =
       action === 'OVERRIDE'
         ? 'OVERRIDDEN'
@@ -1564,6 +1632,14 @@ export function handleMockFallback(endpoint: string, options?: RequestInit): any
   }
 
   if (endpoint.match(/^\/qa\/findings\/[^/]+\/remediation/) && method === 'POST') {
+    if (activeRole !== 'QA Auditor') {
+      throw new Error(
+        JSON.stringify({
+          error: 'RBAC_FORBIDDEN',
+          message: `Role '${activeRole}' cannot approve QA remediation decisions. Switch role to 'QA Auditor'.`,
+        })
+      );
+    }
     const fId = endpoint.split('/')[3];
     const action = body.action || 'APPROVE';
     const statusMap: Record<string, string> = {
@@ -1619,6 +1695,7 @@ export async function fetchApi<T>(endpoint: string, options?: RequestInit): Prom
       ...options,
       headers: {
         'Content-Type': 'application/json',
+        'X-Research-Role': activeRole,
         ...options?.headers,
       },
     });

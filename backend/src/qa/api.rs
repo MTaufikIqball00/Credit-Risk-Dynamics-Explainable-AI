@@ -1,15 +1,22 @@
 use axum::{
     extract::{Path, Query, State},
-    http::{header, StatusCode},
-    response::IntoResponse,
+    http::{header, HeaderMap, StatusCode},
+    response::{
+        sse::{Event, KeepAlive, Sse},
+        IntoResponse,
+    },
     Json,
 };
 use chrono::Utc;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::convert::Infallible;
 use std::sync::Arc;
+use tokio_stream::wrappers::BroadcastStream;
+use tokio_stream::StreamExt;
 use uuid::Uuid;
 
+use crate::api::rbac::require_role;
 use crate::api::system::AppState;
 use super::{
     analyzer::analyze_and_record_findings, build_environment_json, detect_git_commit_sha,
@@ -660,6 +667,59 @@ pub async fn list_qa_findings(
     )
 }
 
+pub async fn stream_qa_events(
+    State(state): State<Arc<AppState>>,
+) -> Sse<impl tokio_stream::Stream<Item = Result<Event, Infallible>>> {
+    let (initial_json, rx_opt) = if let Some(ref qa) = state.qa_engine {
+        let cur = qa.current_run_id.lock().await.clone();
+        let depth = *qa.queue_depth.lock().await;
+        let suites: Vec<String> = qa.active_suites.lock().await.iter().cloned().collect();
+        (
+            json!({
+                "event_type": "CONNECTED",
+                "timestamp": Utc::now().to_rfc3339(),
+                "payload": {
+                    "is_running": cur.is_some(),
+                    "active_run_id": cur,
+                    "queue_depth": depth,
+                    "active_suites": suites
+                }
+            })
+            .to_string(),
+            Some(qa.event_tx.subscribe()),
+        )
+    } else {
+        (
+            json!({
+                "event_type": "UNAVAILABLE",
+                "timestamp": Utc::now().to_rfc3339(),
+                "payload": {}
+            })
+            .to_string(),
+            None,
+        )
+    };
+
+    let initial_stream = tokio_stream::once(Ok::<Event, Infallible>(
+        Event::default().event("qa_status").data(initial_json),
+    ));
+
+    let updates_stream: std::pin::Pin<
+        Box<dyn tokio_stream::Stream<Item = Result<Event, Infallible>> + Send>,
+    > = match rx_opt {
+        Some(rx) => Box::pin(BroadcastStream::new(rx).filter_map(|res| match res {
+            Ok(msg) => Some(Ok::<Event, Infallible>(
+                Event::default().event("qa_status").data(msg),
+            )),
+            Err(_) => None,
+        })),
+        None => Box::pin(tokio_stream::empty::<Result<Event, Infallible>>()),
+    };
+
+    let combined = initial_stream.chain(updates_stream);
+    Sse::new(combined).keep_alive(KeepAlive::default())
+}
+
 #[derive(Debug, Deserialize)]
 pub struct RemediationDecisionRequest {
     pub action: String,
@@ -669,9 +729,22 @@ pub struct RemediationDecisionRequest {
 
 pub async fn submit_remediation_decision(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Path(finding_id): Path<String>,
     Json(req): Json<RemediationDecisionRequest>,
 ) -> impl IntoResponse {
+    let actor_role = match require_role(
+        &headers,
+        &["QA Auditor"],
+        "record QA finding remediation decision",
+    ) {
+        Ok(role) => role,
+        Err((st, msg)) => {
+            let parsed: Value = serde_json::from_str(&msg).unwrap_or_else(|_| json!({"error": msg}));
+            return (st, Json(parsed));
+        }
+    };
+
     let Some(qa) = &state.qa_engine else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -707,7 +780,8 @@ pub async fn submit_remediation_decision(
     let log_id = Uuid::new_v4().to_string();
     let actor = req
         .actor
-        .unwrap_or_else(|| "Principal QA Auditor".to_string());
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(actor_role);
     let _ = sqlx::query(
         "INSERT INTO qa_remediation_logs (id, finding_id, action, actor, notes, before_evidence_json, after_evidence_json, timestamp)
          VALUES (?, ?, ?, ?, ?, NULL, NULL, ?)",

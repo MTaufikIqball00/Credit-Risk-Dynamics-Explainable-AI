@@ -7,10 +7,12 @@ pub mod features;
 pub mod models;
 pub mod monitoring;
 pub mod nlp;
+pub mod rbac;
 pub mod system;
 pub mod transactions;
 pub mod xai;
 
+use axum::http::header::HeaderName;
 use axum::http::{header, HeaderValue, Method};
 use axum::routing::{get, post};
 use axum::Router;
@@ -38,7 +40,12 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     let cors = CorsLayer::new()
         .allow_origin(AllowOrigin::list(origins))
         .allow_methods([Method::GET, Method::POST, Method::PUT, Method::OPTIONS])
-        .allow_headers([header::CONTENT_TYPE, header::AUTHORIZATION, header::ACCEPT]);
+        .allow_headers([
+            header::CONTENT_TYPE,
+            header::AUTHORIZATION,
+            header::ACCEPT,
+            HeaderName::from_static("x-research-role"),
+        ]);
 
     Router::new()
         // System & Overview
@@ -117,6 +124,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/experiments", get(experiments::list_experiments))
         // Autonomous QA & Empirical Audit Engine
         .route("/api/qa/overview", get(crate::qa::api::get_qa_overview))
+        .route("/api/qa/events", get(crate::qa::api::stream_qa_events))
         .route("/api/qa/runs", get(crate::qa::api::list_qa_runs))
         .route("/api/qa/runs/trigger", post(crate::qa::api::trigger_qa_run))
         .route("/api/qa/runs/compare", get(crate::qa::api::compare_qa_runs))

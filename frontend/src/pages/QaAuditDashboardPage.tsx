@@ -19,7 +19,7 @@ import {
   Eye,
   Layers,
 } from 'lucide-react';
-import { api, generateShowcaseQaReport, isShowcaseMode } from '../api/client';
+import { api, generateShowcaseQaReport, isShowcaseMode, subscribeConnectionMode } from '../api/client';
 
 export const QaAuditDashboardPage: React.FC = () => {
   const [overview, setOverview] = useState<any>(null);
@@ -50,6 +50,7 @@ export const QaAuditDashboardPage: React.FC = () => {
   const [compareBaseId, setCompareBaseId] = useState<string>('');
   const [compareTargetId, setCompareTargetId] = useState<string>('');
   const [comparisonResult, setComparisonResult] = useState<any>(null);
+  const [sseStatus, setSseStatus] = useState<'LIVE' | 'SHOWCASE' | 'RECONNECTING'>('SHOWCASE');
 
   const loadAll = async (preserveSelection = true) => {
     try {
@@ -102,12 +103,51 @@ export const QaAuditDashboardPage: React.FC = () => {
 
   useEffect(() => {
     loadAll(false);
+    let eventSource: EventSource | null = null;
+    const unsubscribe = subscribeConnectionMode((mode) => {
+      if (mode === 'live') {
+        if (!eventSource) {
+          setSseStatus('LIVE');
+          eventSource = new EventSource('/api/qa/events');
+          eventSource.onopen = () => setSseStatus('LIVE');
+          eventSource.addEventListener('qa_status', (ev) => {
+            setSseStatus('LIVE');
+            try {
+              const evt = JSON.parse((ev as MessageEvent).data);
+              if (evt?.event && evt.event !== 'CONNECTED') {
+                loadAll(true);
+              }
+            } catch {
+              loadAll(true);
+            }
+          });
+          eventSource.onmessage = () => {
+            loadAll(true);
+          };
+          eventSource.onerror = () => {
+            setSseStatus('RECONNECTING');
+          };
+        }
+      } else {
+        setSseStatus('SHOWCASE');
+        if (eventSource) {
+          eventSource.close();
+          eventSource = null;
+        }
+      }
+    });
     const timer = setInterval(() => {
       if (!isShowcaseMode()) {
         loadAll(true);
       }
     }, 5000);
-    return () => clearInterval(timer);
+    return () => {
+      clearInterval(timer);
+      unsubscribe();
+      if (eventSource) {
+        eventSource.close();
+      }
+    };
   }, []);
 
   useEffect(() => {
@@ -289,6 +329,18 @@ export const QaAuditDashboardPage: React.FC = () => {
                     }`}
                   >
                     {health}
+                  </span>
+                  <span
+                    data-testid="qa-sse-badge"
+                    className={`text-[10px] font-mono px-2 py-0.5 rounded font-semibold border ${
+                      sseStatus === 'LIVE'
+                        ? 'bg-cyan-500/15 text-cyan-300 border-cyan-500/30'
+                        : sseStatus === 'RECONNECTING'
+                        ? 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+                        : 'bg-slate-800 text-slate-400 border-slate-700'
+                    }`}
+                  >
+                    SSE: {sseStatus}
                   </span>
                 </div>
                 <p className="text-xs text-slate-400 mt-0.5">

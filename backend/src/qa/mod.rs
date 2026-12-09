@@ -12,7 +12,7 @@ use std::path::Path;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{broadcast, mpsc, Mutex};
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
@@ -167,6 +167,7 @@ pub struct QaEngine {
     pub current_run_id: Arc<Mutex<Option<String>>>,
     pub queue_depth: Arc<Mutex<usize>>,
     pub ml_service_url: String,
+    pub event_tx: broadcast::Sender<String>,
 }
 
 pub fn detect_git_commit_sha() -> String {
@@ -331,6 +332,7 @@ impl QaEngine {
         }
 
         let (job_tx, mut job_rx) = mpsc::unbounded_channel::<QueuedQaJob>();
+        let (event_tx, _) = broadcast::channel::<String>(128);
         let active_suites = Arc::new(Mutex::new(HashSet::new()));
         let cancel_flags = Arc::new(Mutex::new(HashMap::new()));
         let current_run_id = Arc::new(Mutex::new(None));
@@ -344,6 +346,7 @@ impl QaEngine {
             current_run_id: current_run_id.clone(),
             queue_depth: queue_depth.clone(),
             ml_service_url: ml_service_url.clone(),
+            event_tx,
         };
 
         // Spawn Background Execution Worker
@@ -377,6 +380,10 @@ impl QaEngine {
                     .bind(&job.run_id)
                     .execute(&worker_engine.qa_pool)
                     .await;
+                    worker_engine.emit_event(
+                        "RUN_CANCELLED",
+                        json!({"run_id": job.run_id, "suite_mode": job.suite_mode}),
+                    );
                 } else {
                     // Apply overall suite timeout (180 seconds)
                     let exec_res = tokio::time::timeout(
@@ -395,6 +402,10 @@ impl QaEngine {
                         .bind(&job.run_id)
                         .execute(&worker_engine.qa_pool)
                         .await;
+                        worker_engine.emit_event(
+                            "RUN_FAILED",
+                            json!({"run_id": job.run_id, "suite_mode": job.suite_mode, "reason": "timeout"}),
+                        );
                     }
                 }
 
@@ -553,12 +564,31 @@ impl QaEngine {
         self.job_tx
             .send(QueuedQaJob {
                 run_id: run_id.clone(),
-                suite_mode: mode,
+                suite_mode: mode.clone(),
                 trigger_source: trigger_source.to_string(),
             })
             .map_err(|e| e.to_string())?;
 
+        self.emit_event(
+            "RUN_QUEUED",
+            json!({
+                "run_id": run_id,
+                "suite_mode": mode,
+                "trigger_source": trigger_source
+            }),
+        );
+
         Ok(run_id)
+    }
+
+    pub fn emit_event(&self, event_type: &str, payload: serde_json::Value) {
+        let msg = json!({
+            "event_type": event_type,
+            "timestamp": Utc::now().to_rfc3339(),
+            "payload": payload
+        })
+        .to_string();
+        let _ = self.event_tx.send(msg);
     }
 
     pub async fn cancel_run(&self, run_id: &str) -> Result<bool, String> {

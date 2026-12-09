@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { api } from '../api/client';
-import { Scale, ShieldCheck, AlertTriangle, Info, CheckCircle2, Play, RefreshCw } from 'lucide-react';
+import { Scale, ShieldCheck, AlertTriangle, Info, CheckCircle2, Play, RefreshCw, Download, FileText } from 'lucide-react';
+import { exportFairnessCsv, exportFairnessLatex } from '../utils/researchExport';
 
 export const FairnessValidationPage: React.FC = () => {
   const [report, setReport] = useState<any>(null);
@@ -69,6 +70,32 @@ export const FairnessValidationPage: React.FC = () => {
           >
             {evaluatingAll ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <Play className="w-3.5 h-3.5" />}
             {evaluatingAll ? 'Scoring Cohorts...' : 'Evaluate All Cohorts Now'}
+          </button>
+          <button
+            type="button"
+            data-testid="export-fairness-latex-btn"
+            disabled={!report?.cohort_metrics}
+            onClick={() =>
+              exportFairnessLatex(
+                report.cohort_metrics || [],
+                report.parity_audit,
+                report.evaluated_model || 'LightGBM-Research-v2.0'
+              )
+            }
+            className="px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-mono flex items-center gap-1.5 disabled:opacity-40"
+          >
+            <FileText className="w-3.5 h-3.5 text-indigo-400" />
+            LaTeX
+          </button>
+          <button
+            type="button"
+            data-testid="export-fairness-csv-btn"
+            disabled={!report?.cohort_metrics}
+            onClick={() => exportFairnessCsv(report.cohort_metrics || [])}
+            className="px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-mono flex items-center gap-1.5 disabled:opacity-40"
+          >
+            <Download className="w-3.5 h-3.5 text-emerald-400" />
+            CSV
           </button>
         </div>
       </div>
