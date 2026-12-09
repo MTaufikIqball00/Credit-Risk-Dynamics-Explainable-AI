@@ -43,6 +43,17 @@ class PredictRiskRequest(BaseModel):
     model_type: Optional[str] = "LightGBM"
 
 
+class BatchPredictRequest(BaseModel):
+    rows: List[Dict[str, float]]
+    model_type: Optional[str] = "LightGBM"
+
+
+class RecourseRequest(BaseModel):
+    features: Dict[str, float]
+    model_type: Optional[str] = "LightGBM"
+    target_pd: Optional[float] = 0.12
+
+
 class TrainRequest(BaseModel):
     algorithm: str  # "LightGBM", "XGBoost", or "Baseline_LogReg"
     n_samples: Optional[int] = 500
@@ -90,6 +101,11 @@ def classify_nlp(req: NLPClassifyRequest):
     return classifier_instance.batch_classify(req.descriptions)
 
 
+@app.get("/api/nlp/models")
+def list_nlp_models():
+    return classifier_instance.compare_models()
+
+
 @app.get("/api/nlp/evaluate")
 def evaluate_nlp():
     return classifier_instance.evaluate()
@@ -98,6 +114,20 @@ def evaluate_nlp():
 @app.post("/api/models/predict")
 def predict_risk(req: PredictRiskRequest):
     return explainer_instance.explain_instance(req.features, req.model_type or "LightGBM")
+
+
+@app.post("/api/models/predict-batch")
+def predict_risk_batch(req: BatchPredictRequest):
+    return explainer_instance.predict_batch(req.rows, req.model_type or trainer_instance.active_champion)
+
+
+@app.post("/api/xai/recourse")
+def compute_xai_recourse(req: RecourseRequest):
+    return explainer_instance.compute_recourse(
+        req.features,
+        req.model_type or trainer_instance.active_champion,
+        target_pd=req.target_pd if req.target_pd is not None else 0.12,
+    )
 
 
 @app.post("/api/models/train")

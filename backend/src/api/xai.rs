@@ -4,8 +4,30 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::Json;
-use serde_json::json;
+use serde::Deserialize;
+use serde_json::{json, Map, Value};
 use std::sync::Arc;
+
+#[derive(Debug, Deserialize)]
+pub struct RecourseApiRequest {
+    pub features: Map<String, Value>,
+    pub model_type: Option<String>,
+    pub target_pd: Option<f64>,
+}
+
+pub async fn compute_recourse(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<RecourseApiRequest>,
+) -> impl IntoResponse {
+    let champion = crate::api::models::get_active_champion(&state.pool).await;
+    let model = payload.model_type.unwrap_or(champion.algorithm);
+    let target_pd = payload.target_pd.unwrap_or(0.12).clamp(0.05, 0.50);
+    let res = state
+        .ml_client
+        .compute_recourse(payload.features, Some(model), target_pd)
+        .await;
+    Json(res)
+}
 
 pub async fn get_shap_workspace(
     Path(assessment_id): Path<String>,
@@ -44,11 +66,27 @@ pub async fn get_shap_workspace(
     let global_rank: serde_json::Value =
         serde_json::from_str(&shap.global_importance_rank).unwrap_or(json!([]));
 
+    let (ci_low, ci_high) = if assessment.pd_interval_high > assessment.pd_interval_low {
+        (assessment.pd_interval_low, assessment.pd_interval_high)
+    } else {
+        (
+            ((assessment.probability_of_default - assessment.uncertainty_score).max(0.0) * 10000.0)
+                .round()
+                / 10000.0,
+            ((assessment.probability_of_default + assessment.uncertainty_score).min(1.0) * 10000.0)
+                .round()
+                / 10000.0,
+        )
+    };
+
     Ok(Json(json!({
         "assessment_id": assessment.id,
         "customer_id": assessment.customer_id,
         "model_version": assessment.model_version_id,
         "probability_of_default": assessment.probability_of_default,
+        "uncertainty_score": assessment.uncertainty_score,
+        "pd_interval_low": ci_low,
+        "pd_interval_high": ci_high,
         "risk_category": assessment.risk_category,
         "recommendation": assessment.recommendation,
         "base_value": shap.base_value,

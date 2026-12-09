@@ -56,10 +56,12 @@ class ModelTrainer:
         self.models: Dict[str, Any] = {}
         self.background_X: Dict[str, np.ndarray] = {}
         self.latest_metrics: Dict[str, Dict[str, Any]] = {}
+        self.conformal_q90: Dict[str, float] = {}
         self.active_champion: str = "LightGBM"
         self.active_version_id: str = "LightGBM-Research-v2.0"
         self.active_version_tag: str = "LightGBM-Research-v2.0"
         self.champion_manifest_path = os.path.join(self.artifacts_dir, "champion_manifest.json")
+        self.conformal_path = os.path.join(self.artifacts_dir, "conformal_calibration.json")
 
     def _has_matching_feature_names(self, model: Any) -> bool:
         names = getattr(model, "feature_names_in_", None)
@@ -87,7 +89,23 @@ class ModelTrainer:
         except Exception:
             return None
 
+    def _persist_conformal(self):
+        try:
+            with open(self.conformal_path, "w", encoding="utf-8") as f:
+                json.dump(self.conformal_q90, f, indent=2)
+        except Exception:
+            pass
+
     def initialize_models(self, force_default_retrain: bool = False):
+        if os.path.exists(self.conformal_path):
+            try:
+                with open(self.conformal_path, "r", encoding="utf-8") as f:
+                    loaded_conf = json.load(f)
+                if isinstance(loaded_conf, dict):
+                    self.conformal_q90 = {str(k): float(v) for k, v in loaded_conf.items()}
+            except Exception:
+                pass
+
         X_bg, y_bg = self.generate_synthetic_training_data(500, 42)
         X_train_bg, X_eval_bg, y_train_bg, y_eval_bg = self._split_train_eval(X_bg, y_bg, 42)
 
@@ -106,6 +124,7 @@ class ModelTrainer:
                 m = self._evaluate(loaded, X_eval_bg, y_eval_bg, len(X_train_bg))
                 m["artifact_path"] = full_path
                 self.latest_metrics[algo] = m
+                self.conformal_q90[algo] = float(m.get("conformal_q90", self.conformal_q90.get(algo, 0.15)))
             else:
                 train_fn(X_bg, y_bg, 42)
 
@@ -298,6 +317,8 @@ class ModelTrainer:
         self.models["LightGBM"] = clf
         self.background_X["LightGBM"] = X_train
         self.latest_metrics["LightGBM"] = metrics
+        self.conformal_q90["LightGBM"] = float(metrics.get("conformal_q90", 0.15))
+        self._persist_conformal()
         return clf, metrics
 
     def train_xgboost(
@@ -334,6 +355,8 @@ class ModelTrainer:
         self.models["XGBoost"] = clf
         self.background_X["XGBoost"] = X_train
         self.latest_metrics["XGBoost"] = metrics
+        self.conformal_q90["XGBoost"] = float(metrics.get("conformal_q90", 0.15))
+        self._persist_conformal()
         return clf, metrics
 
     def train_logistic_regression(
@@ -375,6 +398,8 @@ class ModelTrainer:
         self.models["Baseline_LogReg"] = clf
         self.background_X["Baseline_LogReg"] = X_train
         self.latest_metrics["Baseline_LogReg"] = metrics
+        self.conformal_q90["Baseline_LogReg"] = float(metrics.get("conformal_q90", 0.18))
+        self._persist_conformal()
         return clf, metrics
 
     def _evaluate(
@@ -418,6 +443,15 @@ class ModelTrainer:
         cm_arr = confusion_matrix(y_eval, preds, labels=[0, 1])
         tn, fp, fn, tp = cm_arr.ravel()
 
+        # Finite-sample Split Conformal nonconformity quantile at alpha=0.10 (90% coverage)
+        n_cal = len(y_eval)
+        if n_cal > 0:
+            residuals = np.abs(np.asarray(y_eval, dtype=float) - probs)
+            q_level = min(1.0, float(np.ceil((n_cal + 1) * 0.90) / n_cal))
+            conformal_q90 = round(float(np.quantile(residuals, q_level)), 4)
+        else:
+            conformal_q90 = 0.15
+
         return {
             "roc_auc": round(float(roc), 4),
             "pr_auc": round(float(pr), 4),
@@ -426,6 +460,7 @@ class ModelTrainer:
             "recall": round(float(rec), 4),
             "brier_score": round(float(brier), 4),
             "log_loss": round(float(loss), 4),
+            "conformal_q90": conformal_q90,
             "split_strategy": split_strategy,
             "train_samples": int(train_samples),
             "eval_samples": int(len(y_eval)),

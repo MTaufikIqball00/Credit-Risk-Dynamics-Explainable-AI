@@ -136,6 +136,8 @@ CREATE TABLE IF NOT EXISTS credit_assessments (
     risk_category TEXT NOT NULL, -- LOW, MODERATE, HIGH, VERY_HIGH
     recommendation TEXT NOT NULL, -- APPROVE_SUPPORTED, REVIEW_RECOMMENDED, CAUTION_FLAGGED
     uncertainty_score REAL NOT NULL DEFAULT 0.0,
+    pd_interval_low REAL NOT NULL DEFAULT 0.0,
+    pd_interval_high REAL NOT NULL DEFAULT 0.0,
     data_completeness REAL NOT NULL,
     review_status TEXT NOT NULL DEFAULT 'PENDING_REVIEW', -- PENDING_REVIEW, REVIEWED_APPROVED, REVIEWED_REJECTED, OVERRIDDEN
     reviewer_notes TEXT,

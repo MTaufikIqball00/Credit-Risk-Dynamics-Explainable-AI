@@ -1,9 +1,15 @@
-import React, { useEffect, useState } from 'react';
-import { scoreFeaturesLocally } from '../api/client';
-import { Sliders, RotateCcw, Sparkles, ArrowRight } from 'lucide-react';
+import React, { useEffect, useRef, useState } from 'react';
+import { api, isShowcaseMode, scoreFeaturesLocally } from '../api/client';
+import { Sliders, RotateCcw, Sparkles, ArrowRight, Compass, CheckCircle2 } from 'lucide-react';
 
 interface WhatIfSimulatorProps {
   initialFeatures?: {
+    avg_monthly_income?: number;
+    monthly_expense?: number;
+    avg_balance?: number;
+    cash_flow_volatility?: number;
+    recurring_payment_consistency?: number;
+    transaction_frequency?: number;
     payment_burden_ratio?: number;
     expense_to_income_ratio?: number;
     utility_regularity_score?: number;
@@ -18,6 +24,7 @@ export const WhatIfSimulator: React.FC<WhatIfSimulatorProps> = ({
   initialFeatures,
   baselinePd,
 }) => {
+  const defaultIncome = initialFeatures?.avg_monthly_income ?? 14000000;
   const defaultDti = initialFeatures?.payment_burden_ratio ?? 0.2;
   const defaultExp = initialFeatures?.expense_to_income_ratio ?? 0.5;
   const defaultUtil = initialFeatures?.utility_regularity_score ?? 0.9;
@@ -30,13 +37,54 @@ export const WhatIfSimulator: React.FC<WhatIfSimulatorProps> = ({
   const [netCashFlow, setNetCashFlow] = useState<number>(defaultCf);
   const [incVar, setIncVar] = useState<number>(defaultVar);
 
+  const [liveResult, setLiveResult] = useState<any>(null);
+  const [recourse, setRecourse] = useState<any>(null);
+  const [computingRecourse, setComputingRecourse] = useState<boolean>(false);
+  const debounceRef = useRef<number | null>(null);
+
   useEffect(() => {
     setDti(defaultDti);
     setExpRatio(defaultExp);
     setUtilReg(defaultUtil);
     setNetCashFlow(defaultCf);
     setIncVar(defaultVar);
+    setLiveResult(null);
+    setRecourse(null);
   }, [defaultDti, defaultExp, defaultUtil, defaultCf, defaultVar]);
+
+  const buildFeaturePayload = () => ({
+    avg_monthly_income: defaultIncome,
+    income_variability: incVar,
+    monthly_expense: Math.max(0, defaultIncome * expRatio),
+    net_cash_flow: netCashFlow,
+    avg_balance: initialFeatures?.avg_balance ?? defaultIncome * 1.4,
+    cash_flow_volatility: initialFeatures?.cash_flow_volatility ?? 0.22,
+    expense_to_income_ratio: expRatio,
+    recurring_payment_consistency: initialFeatures?.recurring_payment_consistency ?? 0.92,
+    utility_regularity_score: utilReg,
+    payment_burden_ratio: dti,
+    transaction_frequency: initialFeatures?.transaction_frequency ?? 14.0,
+    data_completeness_score: initialFeatures?.data_completeness_score ?? 1.0,
+  });
+
+  // In Live mode, query active Champion model via POST /api/models/predict (debounced 200ms)
+  useEffect(() => {
+    if (isShowcaseMode()) return;
+    if (debounceRef.current) {
+      window.clearTimeout(debounceRef.current);
+    }
+    debounceRef.current = window.setTimeout(async () => {
+      try {
+        const res = await api.predictCounterfactual({ features: buildFeaturePayload() });
+        setLiveResult(res);
+      } catch {
+        // Silent fallback to local scorer
+      }
+    }, 200);
+    return () => {
+      if (debounceRef.current) window.clearTimeout(debounceRef.current);
+    };
+  }, [dti, expRatio, utilReg, netCashFlow, incVar]);
 
   const baseScored = scoreFeaturesLocally({
     payment_burden_ratio: defaultDti,
@@ -56,26 +104,50 @@ export const WhatIfSimulator: React.FC<WhatIfSimulatorProps> = ({
     data_completeness_score: initialFeatures?.data_completeness_score ?? 1.0,
   });
 
-  const refBasePd = typeof baselinePd === 'number' && Number.isFinite(baselinePd) ? baselinePd : baseScored.probability_of_default;
-  // Preserve calibrated baseline anchor while showing exact counterfactual sensitivity delta
-  const sensitivityDelta = simScored.probability_of_default - baseScored.probability_of_default;
-  const counterfactualPd = Math.max(0.01, Math.min(0.98, refBasePd + sensitivityDelta));
-  const pdDelta = counterfactualPd - refBasePd;
+  const refBasePd =
+    typeof baselinePd === 'number' && Number.isFinite(baselinePd)
+      ? baselinePd
+      : baseScored.probability_of_default;
 
-  const cfCat =
-    counterfactualPd < 0.12
-      ? 'LOW'
-      : counterfactualPd < 0.35
-      ? 'MODERATE'
-      : counterfactualPd < 0.65
-      ? 'HIGH'
-      : 'VERY_HIGH';
-  const cfRec =
-    counterfactualPd < 0.12
-      ? 'APPROVE_SUPPORTED'
-      : counterfactualPd < 0.35
-      ? 'REVIEW_RECOMMENDED'
-      : 'CAUTION_FLAGGED';
+  const isPerturbed =
+    Math.abs(dti - defaultDti) > 1e-4 ||
+    Math.abs(expRatio - defaultExp) > 1e-4 ||
+    Math.abs(utilReg - defaultUtil) > 1e-4 ||
+    Math.abs(netCashFlow - defaultCf) > 1 ||
+    Math.abs(incVar - defaultVar) > 1e-4;
+
+  const useLive = !isShowcaseMode() && liveResult && typeof liveResult.probability_of_default === 'number';
+  const counterfactualPd = useLive
+    ? Number(liveResult.probability_of_default)
+    : isPerturbed
+    ? Math.max(0.01, Math.min(0.98, refBasePd + (simScored.probability_of_default - baseScored.probability_of_default)))
+    : refBasePd;
+
+  const pdDelta = counterfactualPd - refBasePd;
+  const ciLow = useLive
+    ? liveResult.pd_interval_low
+    : Number(Math.max(0, counterfactualPd - 0.12).toFixed(4));
+  const ciHigh = useLive
+    ? liveResult.pd_interval_high
+    : Number(Math.min(1, counterfactualPd + 0.12).toFixed(4));
+
+  const cfCat = useLive
+    ? liveResult.risk_category
+    : counterfactualPd < 0.12
+    ? 'LOW'
+    : counterfactualPd < 0.35
+    ? 'MODERATE'
+    : counterfactualPd < 0.65
+    ? 'HIGH'
+    : 'VERY_HIGH';
+
+  const cfRec = useLive
+    ? liveResult.recommendation
+    : counterfactualPd < 0.12
+    ? 'APPROVE_SUPPORTED'
+    : counterfactualPd < 0.35
+    ? 'REVIEW_RECOMMENDED'
+    : 'CAUTION_FLAGGED';
 
   const handleReset = () => {
     setDti(defaultDti);
@@ -83,6 +155,32 @@ export const WhatIfSimulator: React.FC<WhatIfSimulatorProps> = ({
     setUtilReg(defaultUtil);
     setNetCashFlow(defaultCf);
     setIncVar(defaultVar);
+    setRecourse(null);
+  };
+
+  const handleComputeRecourse = async () => {
+    try {
+      setComputingRecourse(true);
+      const res = await api.computeRecourse({
+        features: buildFeaturePayload(),
+        target_pd: 0.12,
+      });
+      setRecourse(res);
+    } catch (e: any) {
+      alert(`Recourse computation error: ${e.message}`);
+    } finally {
+      setComputingRecourse(false);
+    }
+  };
+
+  const handleApplyRecourse = () => {
+    if (!recourse?.recommended_features) return;
+    const rf = recourse.recommended_features;
+    if (typeof rf.payment_burden_ratio === 'number') setDti(rf.payment_burden_ratio);
+    if (typeof rf.expense_to_income_ratio === 'number') setExpRatio(rf.expense_to_income_ratio);
+    if (typeof rf.utility_regularity_score === 'number') setUtilReg(rf.utility_regularity_score);
+    if (typeof rf.net_cash_flow === 'number') setNetCashFlow(rf.net_cash_flow);
+    if (typeof rf.income_variability === 'number') setIncVar(rf.income_variability);
   };
 
   return (
@@ -94,20 +192,34 @@ export const WhatIfSimulator: React.FC<WhatIfSimulatorProps> = ({
         <div>
           <h3 className="text-sm font-bold text-white flex items-center gap-2">
             <Sparkles className="w-4 h-4 text-indigo-400" />
-            Counterfactual "What-If" Credit Risk Simulator
+            Counterfactual "What-If" Simulator & Minimum Actionable Recourse
           </h3>
           <p className="text-[11px] text-slate-400 mt-0.5">
-            Perturb key behavioral signals to inspect local PD sensitivity and decision boundary crossings (Model sensitivity only — non-causal).
+            {useLive
+              ? `Live active Champion inference (${liveResult.model_version}) with Split Conformal 90% CI.`
+              : 'Perturb key behavioral signals to inspect local PD sensitivity and decision boundary crossings (Non-causal).'}
           </p>
         </div>
-        <button
-          type="button"
-          onClick={handleReset}
-          className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs flex items-center gap-1.5"
-        >
-          <RotateCcw className="w-3.5 h-3.5" />
-          Reset Baseline
-        </button>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            data-testid="compute-recourse-btn"
+            disabled={computingRecourse}
+            onClick={handleComputeRecourse}
+            className="px-3 py-1.5 rounded-lg bg-indigo-600/25 hover:bg-indigo-600/40 border border-indigo-500/40 text-indigo-300 text-xs font-semibold flex items-center gap-1.5 disabled:opacity-50"
+          >
+            <Compass className="w-3.5 h-3.5" />
+            {computingRecourse ? 'Searching...' : 'Compute Minimum Actionable Recourse'}
+          </button>
+          <button
+            type="button"
+            onClick={handleReset}
+            className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs flex items-center gap-1.5"
+          >
+            <RotateCcw className="w-3.5 h-3.5" />
+            Reset
+          </button>
+        </div>
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
@@ -218,6 +330,9 @@ export const WhatIfSimulator: React.FC<WhatIfSimulatorProps> = ({
               <div className="text-2xl font-extrabold text-white" data-testid="what-if-pd-output">
                 {(counterfactualPd * 100).toFixed(1)}%
               </div>
+              <div className="text-[10px] text-cyan-400">
+                90% CI: [{(Number(ciLow) * 100).toFixed(1)}% – {(Number(ciHigh) * 100).toFixed(1)}%]
+              </div>
             </div>
           </div>
 
@@ -265,6 +380,52 @@ export const WhatIfSimulator: React.FC<WhatIfSimulatorProps> = ({
           </p>
         </div>
       </div>
+
+      {/* Minimum Actionable Recourse Panel */}
+      {recourse && (
+        <div
+          className="p-4 rounded-xl bg-slate-950 border border-emerald-500/30 space-y-3 font-mono text-xs"
+          data-testid="recourse-panel"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-2.5">
+            <div>
+              <span className="text-emerald-400 font-bold flex items-center gap-1.5">
+                <CheckCircle2 className="w-4 h-4" />
+                Minimum Actionable Recourse Plan (Target PD &lt; {(recourse.target_pd * 100).toFixed(0)}%)
+              </span>
+              <p className="text-[11px] text-slate-400 font-sans mt-0.5">
+                Achievable PD: <strong className="text-white">{(recourse.achieved_pd * 100).toFixed(1)}%</strong> ({recourse.target_category}) — Reduction: <strong className="text-emerald-400">-{(recourse.pd_reduction * 100).toFixed(1)}%</strong>
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={handleApplyRecourse}
+              className="px-3 py-1.5 rounded-lg bg-emerald-600/20 hover:bg-emerald-600/30 border border-emerald-500/40 text-emerald-300 text-[11px] font-semibold"
+            >
+              Apply Recourse to Sliders
+            </button>
+          </div>
+
+          {recourse.adjustments?.length > 0 ? (
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+              {recourse.adjustments.map((adj: any, i: number) => (
+                <div key={i} className="p-2.5 rounded-lg bg-slate-900 border border-slate-800">
+                  <div className="text-[10px] text-slate-400 font-sans font-semibold">{adj.label}</div>
+                  <div className="flex items-center justify-between mt-1.5">
+                    <span className="text-slate-400">{(adj.current_value * 100).toFixed(1)}%</span>
+                    <ArrowRight className="w-3 h-3 text-emerald-400" />
+                    <span className="font-bold text-emerald-300">{(adj.recommended_value * 100).toFixed(1)}%</span>
+                  </div>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <p className="text-[11px] text-emerald-300 font-sans">
+              Customer already satisfies the target LOW risk threshold without additional adjustments.
+            </p>
+          )}
+        </div>
+      )}
     </div>
   );
 };

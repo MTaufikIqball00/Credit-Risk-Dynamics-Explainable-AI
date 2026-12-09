@@ -121,3 +121,43 @@ def test_oot_training_and_champion_reload(tmp_path):
     assert reloaded.active_champion == "XGBoost"
     assert reloaded.active_version_id == "mv-xgb-77"
     assert reloaded.active_version_tag == "XGBoost-OOT-v2"
+
+
+def test_conformal_interval_and_recourse():
+    risky_features = {
+        "avg_monthly_income": 9000000.0,
+        "income_variability": 0.35,
+        "monthly_expense": 7800000.0,
+        "net_cash_flow": 1200000.0,
+        "avg_balance": 4500000.0,
+        "cash_flow_volatility": 0.45,
+        "expense_to_income_ratio": 0.86,
+        "recurring_payment_consistency": 0.65,
+        "utility_regularity_score": 0.45,
+        "payment_burden_ratio": 0.42,
+        "transaction_frequency": 9.0,
+        "data_completeness_score": 0.90,
+    }
+    exp = explainer_instance.explain_instance(risky_features, "LightGBM")
+    assert 0.0 <= exp["pd_interval_low"] <= exp["probability_of_default"] <= exp["pd_interval_high"] <= 1.0
+    assert exp["conformal_coverage_target"] == 0.90
+    assert exp["conformal_q90"] > 0.0
+
+    rec = explainer_instance.compute_recourse(risky_features, "LightGBM", target_pd=0.12)
+    assert rec["achieved_pd"] < rec["current_pd"]
+    assert rec["pd_reduction"] > 0.0
+    assert len(rec["adjustments"]) > 0
+
+
+def test_honest_dual_nlp_comparison():
+    cmp = classifier_instance.compare_models()
+    models = cmp["models"]
+    assert len(models) == 2
+    names = " ".join(m["name"] for m in models)
+    assert "Indo-FinBERT" not in names
+    assert "Logistic Regression" in names
+    assert "LinearSVC" in names
+    for m in models:
+        assert m["f1_macro"] >= 0.70
+        assert m["accuracy"] >= 0.70
+        assert m["latency_ms"] > 0.0

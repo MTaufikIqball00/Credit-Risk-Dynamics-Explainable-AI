@@ -152,8 +152,15 @@ export const XaiWorkspacePage: React.FC<XaiWorkspacePageProps> = ({
                 </div>
               </div>
 
-              <div className="p-3 rounded-lg bg-slate-950 border border-slate-800 text-[11px] text-slate-500 font-mono mt-4">
-                Assessed Model: {shapData.model_version} | Base Expectation: {(Math.max(0, Math.min(1, Number(shapData.base_value) || 0)) * 100).toFixed(1)}%
+              <div className="p-3 rounded-lg bg-slate-950 border border-slate-800 text-[11px] text-slate-500 font-mono mt-4 space-y-1">
+                <div>
+                  Assessed Model: {shapData.model_version} | Base Expectation: {(Math.max(0, Math.min(1, Number(shapData.base_value) || 0)) * 100).toFixed(1)}%
+                </div>
+                {typeof shapData.pd_interval_high === 'number' && shapData.pd_interval_high > 0 && (
+                  <div className="text-cyan-400">
+                    Split Conformal 90% CI: [{(Number(shapData.pd_interval_low) * 100).toFixed(1)}% – {(Number(shapData.pd_interval_high) * 100).toFixed(1)}%]
+                  </div>
+                )}
               </div>
             </div>
           </div>

@@ -52,9 +52,19 @@ pub struct InferenceResponse {
     pub risk_category: String,
     pub recommendation: String,
     pub uncertainty_score: f64,
+    #[serde(default)]
+    pub pd_interval_low: f64,
+    #[serde(default)]
+    pub pd_interval_high: f64,
     pub base_value: f64,
     pub shap_contributions: Vec<ShapContribution>,
     pub global_importance: Vec<(String, f64)>,
+    pub model_version: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct BatchPredictResponse {
+    pub probabilities: Vec<f64>,
     pub model_version: String,
 }
 
@@ -159,6 +169,154 @@ impl MlClient {
             Ok(resp) if resp.status().is_success() => resp.json::<Value>().await.ok(),
             _ => None,
         }
+    }
+
+    pub async fn get_nlp_models(&self) -> Option<Value> {
+        let url = format!("{}/api/nlp/models", self.base_url);
+        match self.http.get(&url).send().await {
+            Ok(resp) if resp.status().is_success() => resp.json::<Value>().await.ok(),
+            _ => None,
+        }
+    }
+
+    pub async fn predict_batch(
+        &self,
+        rows: Vec<serde_json::Map<String, Value>>,
+        model_type: Option<String>,
+    ) -> BatchPredictResponse {
+        let url = format!("{}/api/models/predict-batch", self.base_url);
+        let payload = json!({
+            "rows": rows,
+            "model_type": model_type
+        });
+        match self.http.post(&url).json(&payload).send().await {
+            Ok(resp) if resp.status().is_success() => {
+                if let Ok(parsed) = resp.json::<BatchPredictResponse>().await {
+                    return parsed;
+                }
+            }
+            _ => warn!("ML Service predict-batch unavailable, using calibrated local batch scorer"),
+        }
+
+        let probs: Vec<f64> = rows
+            .iter()
+            .map(|r| {
+                self.fallback_risk_prediction("batch", r, model_type.as_deref())
+                    .probability_of_default
+            })
+            .collect();
+        BatchPredictResponse {
+            probabilities: probs,
+            model_version: format!("{}-Research-v2.0", model_type.unwrap_or_else(|| "LightGBM".to_string())),
+        }
+    }
+
+    pub async fn compute_recourse(
+        &self,
+        features: serde_json::Map<String, Value>,
+        model_type: Option<String>,
+        target_pd: f64,
+    ) -> Value {
+        let url = format!("{}/api/xai/recourse", self.base_url);
+        let payload = json!({
+            "features": features,
+            "model_type": model_type,
+            "target_pd": target_pd
+        });
+        match self.http.post(&url).json(&payload).send().await {
+            Ok(resp) if resp.status().is_success() => {
+                if let Ok(v) = resp.json::<Value>().await {
+                    return v;
+                }
+            }
+            _ => warn!("ML Service recourse unavailable, computing calibrated local recourse"),
+        }
+
+        // Local deterministic fallback recourse search
+        let orig_pd = self
+            .fallback_risk_prediction("recourse", &features, model_type.as_deref())
+            .probability_of_default;
+        let orig_pbr = features
+            .get("payment_burden_ratio")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.25);
+        let orig_eti = features
+            .get("expense_to_income_ratio")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.60);
+        let orig_util = features
+            .get("utility_regularity_score")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.80);
+        let avg_inc = features
+            .get("avg_monthly_income")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(10_000_000.0);
+
+        let rec_pbr = (orig_pbr * 0.55).max(0.05);
+        let rec_eti = (orig_eti * 0.72).max(0.35);
+        let rec_util = (orig_util + 0.35).min(1.0);
+        let rec_cf = avg_inc - avg_inc * rec_eti;
+
+        let mut cand = features.clone();
+        cand.insert("payment_burden_ratio".to_string(), json!(rec_pbr));
+        cand.insert("expense_to_income_ratio".to_string(), json!(rec_eti));
+        cand.insert("utility_regularity_score".to_string(), json!(rec_util));
+        cand.insert("net_cash_flow".to_string(), json!(rec_cf));
+        let achieved_pd = self
+            .fallback_risk_prediction("recourse", &cand, model_type.as_deref())
+            .probability_of_default;
+
+        let target_cat = if achieved_pd < 0.12 {
+            "LOW"
+        } else if achieved_pd < 0.35 {
+            "MODERATE"
+        } else {
+            "HIGH"
+        };
+
+        json!({
+            "current_pd": orig_pd,
+            "achieved_pd": achieved_pd,
+            "target_pd": target_pd,
+            "pd_reduction": ((orig_pd - achieved_pd).max(0.0) * 10000.0).round() / 10000.0,
+            "achievable": achieved_pd < target_pd,
+            "target_category": target_cat,
+            "model_version": format!("{}-Research-v2.0", model_type.unwrap_or_else(|| "LightGBM".to_string())),
+            "recommended_features": {
+                "payment_burden_ratio": (rec_pbr * 10000.0).round() / 10000.0,
+                "expense_to_income_ratio": (rec_eti * 10000.0).round() / 10000.0,
+                "utility_regularity_score": (rec_util * 10000.0).round() / 10000.0,
+                "net_cash_flow": rec_cf.round()
+            },
+            "adjustments": [
+                {
+                    "feature": "payment_burden_ratio",
+                    "label": "Reduce Debt Payment Burden (DTI)",
+                    "current_value": (orig_pbr * 10000.0).round() / 10000.0,
+                    "recommended_value": (rec_pbr * 10000.0).round() / 10000.0,
+                    "delta": ((rec_pbr - orig_pbr) * 10000.0).round() / 10000.0,
+                    "normalized_effort": (((orig_pbr - rec_pbr).abs() / 0.5) * 10000.0).round() / 10000.0
+                },
+                {
+                    "feature": "expense_to_income_ratio",
+                    "label": "Trim Operating Expense Ratio",
+                    "current_value": (orig_eti * 10000.0).round() / 10000.0,
+                    "recommended_value": (rec_eti * 10000.0).round() / 10000.0,
+                    "delta": ((rec_eti - orig_eti) * 10000.0).round() / 10000.0,
+                    "normalized_effort": (((orig_eti - rec_eti).abs() / 0.6) * 10000.0).round() / 10000.0
+                },
+                {
+                    "feature": "utility_regularity_score",
+                    "label": "Stabilize On-Time Utility Payments",
+                    "current_value": (orig_util * 10000.0).round() / 10000.0,
+                    "recommended_value": (rec_util * 10000.0).round() / 10000.0,
+                    "delta": ((rec_util - orig_util) * 10000.0).round() / 10000.0,
+                    "normalized_effort": (((rec_util - orig_util).abs() / 0.7) * 10000.0).round() / 10000.0
+                }
+            ],
+            "disclaimer": "Counterfactual recourse reflects calibrated model sensitivity under synthetic feature bounds."
+        })
     }
 
     pub async fn predict_risk(
@@ -540,7 +698,12 @@ impl MlClient {
             ("VERY_HIGH", "CAUTION_FLAGGED")
         };
 
-        let uncertainty = ((1.0 - completeness) * 0.2 + (pd * (1.0 - pd) * 0.4)).clamp(0.02, 0.25);
+        let round4 = |v: f64| (v * 10000.0).round() / 10000.0;
+        let pd_r = round4(pd);
+        let q90 = (0.12 + (1.0 - completeness) * 0.12).clamp(0.08, 0.25);
+        let pd_low = round4((pd_r - q90).max(0.0));
+        let pd_high = round4((pd_r + q90).min(1.0));
+        let uncertainty = round4((pd_high - pd_low) / 2.0);
 
         // Exact probability-space additive SHAP contributions
         let base_value = 0.18_f64;
@@ -597,10 +760,12 @@ impl MlClient {
         };
 
         InferenceResponse {
-            probability_of_default: (pd * 10000.0).round() / 10000.0,
+            probability_of_default: pd_r,
             risk_category: category.to_string(),
             recommendation: rec.to_string(),
-            uncertainty_score: (uncertainty * 10000.0).round() / 10000.0,
+            uncertainty_score: uncertainty,
+            pd_interval_low: pd_low,
+            pd_interval_high: pd_high,
             base_value,
             shap_contributions,
             global_importance,

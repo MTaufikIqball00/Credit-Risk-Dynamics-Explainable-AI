@@ -130,9 +130,10 @@ function scoreFeaturesLocally(features: {
     recommendation = 'CAUTION_FLAGGED';
   }
 
-  const uncertainty_score = Number(
-    Math.max(0.02, Math.min(0.25, (1 - comp) * 0.2 + pd * (1 - pd) * 0.38)).toFixed(4)
-  );
+  const q90 = Number((0.12 + (1 - comp) * 0.12).toFixed(4));
+  const pd_interval_low = Number(Math.max(0, pd - q90).toFixed(4));
+  const pd_interval_high = Number(Math.min(1, pd + q90).toFixed(4));
+  const uncertainty_score = Number(((pd_interval_high - pd_interval_low) / 2).toFixed(4));
 
   // Exact probability-space additive contributions
   const base_value = 0.18;
@@ -167,6 +168,8 @@ function scoreFeaturesLocally(features: {
     risk_category,
     recommendation,
     uncertainty_score,
+    pd_interval_low,
+    pd_interval_high,
     data_completeness: comp,
     base_value,
     waterfall_contributions,
@@ -306,6 +309,7 @@ const showcaseState = {
   qaSchedules: MOCK_QA_SCHEDULES.map((s) => ({ ...s })),
   qaTestCases: MOCK_QA_TEST_CASES.map((t) => ({ ...t })),
   modelsComparison: MOCK_MODEL_COMPARISON.map((m) => ({ ...m })) as any[],
+  fairnessAllEvaluated: false,
 };
 
 export function generateShowcaseQaReport(format: 'json' | 'csv' | 'markdown', runId?: string): {
@@ -758,6 +762,19 @@ export function handleMockFallback(endpoint: string, options?: RequestInit): any
     };
   }
 
+  if (endpoint.startsWith('/models/predict') && method === 'POST') {
+    const f = body.features || {};
+    const scored = scoreFeaturesLocally(f);
+    const champ =
+      showcaseState.modelsComparison.find((m: any) => m.status === 'CHAMPION') ||
+      showcaseState.modelsComparison[0];
+    return {
+      ...scored,
+      model_version: champ?.model_name || 'LightGBM-Research-v2.0',
+      shap_contributions: scored.waterfall_contributions,
+    };
+  }
+
   if (endpoint.startsWith('/models/compare')) {
     const champ =
       showcaseState.modelsComparison.find((m: any) => m.status === 'CHAMPION') ||
@@ -919,6 +936,101 @@ export function handleMockFallback(endpoint: string, options?: RequestInit): any
     return { assessments: showcaseState.assessments };
   }
 
+  if (endpoint.startsWith('/xai/recourse') && method === 'POST') {
+    const f = body.features || {};
+    const targetPd = Number(body.target_pd) || 0.12;
+    const origPbr = Number(f.payment_burden_ratio ?? 0.25);
+    const origEti = Number(f.expense_to_income_ratio ?? 0.6);
+    const origUtil = Number(f.utility_regularity_score ?? 0.8);
+    const origVar = Number(f.income_variability ?? 0.15);
+    const avgInc = Number(f.avg_monthly_income ?? 10000000);
+    const baseScored = scoreFeaturesLocally(f);
+
+    type RecCandidate = { effort: number; pd: number; pbr: number; eti: number; util: number; vari: number };
+    let best: RecCandidate | null = null;
+    let bestReach: RecCandidate | null = null;
+
+    for (const sp of [0, 0.35, 0.7, 1]) {
+      for (const se of [0, 0.35, 0.7, 1]) {
+        for (const su of [0, 0.5, 1]) {
+          if (sp === 0 && se === 0 && su === 0) continue;
+          const pbr = origPbr - sp * Math.max(0, origPbr - 0.05);
+          const eti = origEti - se * Math.max(0, origEti - 0.3);
+          const util = origUtil + su * Math.max(0, 1.0 - origUtil);
+          const cf = avgInc - avgInc * eti;
+          const eff =
+            Math.abs(pbr - origPbr) / 0.5 +
+            Math.abs(eti - origEti) / 0.6 +
+            Math.abs(util - origUtil) / 0.7;
+          const sc = scoreFeaturesLocally({
+            payment_burden_ratio: pbr,
+            expense_to_income_ratio: eti,
+            utility_regularity_score: util,
+            net_cash_flow: cf,
+            income_variability: origVar,
+          });
+          const cand = { effort: eff, pd: sc.probability_of_default, pbr, eti, util, vari: origVar };
+          if (!best || cand.pd < best.pd - 1e-4 || (Math.abs(cand.pd - best.pd) <= 1e-4 && cand.effort < best.effort)) {
+            best = cand;
+          }
+          if (cand.pd < targetPd && (!bestReach || cand.effort < bestReach.effort)) {
+            bestReach = cand;
+          }
+        }
+      }
+    }
+
+    const chosen = bestReach || best || { effort: 0, pd: baseScored.probability_of_default, pbr: origPbr, eti: origEti, util: origUtil, vari: origVar };
+    const adjustments = [
+      {
+        feature: 'payment_burden_ratio',
+        label: 'Reduce Debt Payment Burden (DTI)',
+        current_value: Number(origPbr.toFixed(4)),
+        recommended_value: Number(chosen.pbr.toFixed(4)),
+        delta: Number((chosen.pbr - origPbr).toFixed(4)),
+        normalized_effort: Number((Math.abs(chosen.pbr - origPbr) / 0.5).toFixed(4)),
+      },
+      {
+        feature: 'expense_to_income_ratio',
+        label: 'Trim Operating Expense Ratio',
+        current_value: Number(origEti.toFixed(4)),
+        recommended_value: Number(chosen.eti.toFixed(4)),
+        delta: Number((chosen.eti - origEti).toFixed(4)),
+        normalized_effort: Number((Math.abs(chosen.eti - origEti) / 0.6).toFixed(4)),
+      },
+      {
+        feature: 'utility_regularity_score',
+        label: 'Stabilize On-Time Utility Payments',
+        current_value: Number(origUtil.toFixed(4)),
+        recommended_value: Number(chosen.util.toFixed(4)),
+        delta: Number((chosen.util - origUtil).toFixed(4)),
+        normalized_effort: Number((Math.abs(chosen.util - origUtil) / 0.7).toFixed(4)),
+      },
+    ]
+      .filter((a) => Math.abs(a.delta) > 1e-4)
+      .sort((a, b) => a.normalized_effort - b.normalized_effort);
+
+    return {
+      current_pd: baseScored.probability_of_default,
+      achieved_pd: chosen.pd,
+      target_pd: targetPd,
+      pd_reduction: Number(Math.max(0, baseScored.probability_of_default - chosen.pd).toFixed(4)),
+      achievable: chosen.pd < targetPd,
+      target_category:
+        chosen.pd < 0.12 ? 'LOW' : chosen.pd < 0.35 ? 'MODERATE' : chosen.pd < 0.65 ? 'HIGH' : 'VERY_HIGH',
+      total_normalized_effort: Number(chosen.effort.toFixed(4)),
+      recommended_features: {
+        payment_burden_ratio: Number(chosen.pbr.toFixed(4)),
+        expense_to_income_ratio: Number(chosen.eti.toFixed(4)),
+        utility_regularity_score: Number(chosen.util.toFixed(4)),
+        net_cash_flow: Math.round(avgInc - avgInc * chosen.eti),
+        income_variability: Number(chosen.vari.toFixed(4)),
+      },
+      adjustments,
+      disclaimer: 'Simulated recourse reflects score sensitivity within synthetic bounds.',
+    };
+  }
+
   // 8. XAI
   if (endpoint.startsWith('/xai/shap/')) {
     const assessmentId = endpoint.split('/')[3];
@@ -1069,6 +1181,81 @@ export function handleMockFallback(endpoint: string, options?: RequestInit): any
     };
   }
 
+  if (endpoint.startsWith('/monitoring/portfolio-stress') && method === 'POST') {
+    const incShock = Math.max(0, Math.min(80, Number(body.income_shock_pct ?? 20)));
+    const expInf = Math.max(0, Math.min(100, Number(body.expense_inflation_pct ?? 15)));
+    const lgdPct = Math.max(5, Math.min(100, Number(body.lgd_pct ?? 45)));
+    const baseEad = Math.max(1000000, Number(body.base_ead_idr ?? 50000000));
+    const lgd = lgdPct / 100;
+    const snaps = showcaseState.featureSnapshots;
+
+    const baseTiers: Record<string, number> = { LOW: 0, MODERATE: 0, HIGH: 0, VERY_HIGH: 0 };
+    const stressTiers: Record<string, number> = { LOW: 0, MODERATE: 0, HIGH: 0, VERY_HIGH: 0 };
+    const rank: Record<string, number> = { LOW: 0, MODERATE: 1, HIGH: 2, VERY_HIGH: 3 };
+    let baseEcl = 0;
+    let stressEcl = 0;
+    let basePdSum = 0;
+    let stressPdSum = 0;
+    let downgraded = 0;
+
+    for (const s of snaps) {
+      const b = scoreFeaturesLocally(s);
+      const sInc = Math.max(100000, s.avg_monthly_income * (1 - incShock / 100));
+      const sExp = s.monthly_expense * (1 + expInf / 100);
+      const impliedOblig = s.payment_burden_ratio * s.avg_monthly_income;
+      const st = scoreFeaturesLocally({
+        payment_burden_ratio: Math.min(2.0, impliedOblig / sInc),
+        expense_to_income_ratio: Math.min(2.5, sExp / sInc),
+        utility_regularity_score: s.utility_regularity_score,
+        net_cash_flow: sInc - sExp,
+        income_variability: Math.min(2.0, s.income_variability * (1 + incShock / 200)),
+        data_completeness_score: s.data_completeness_score,
+      });
+      basePdSum += b.probability_of_default;
+      stressPdSum += st.probability_of_default;
+      baseEcl += b.probability_of_default * lgd * baseEad;
+      stressEcl += st.probability_of_default * lgd * baseEad;
+      baseTiers[b.risk_category] += 1;
+      stressTiers[st.risk_category] += 1;
+      if (rank[st.risk_category] > rank[b.risk_category]) downgraded += 1;
+    }
+
+    const n = Math.max(snaps.length, 1);
+    const eclDelta = Math.round(stressEcl - baseEcl);
+    const eclDeltaPct = baseEcl > 0 ? Number((((stressEcl - baseEcl) / baseEcl) * 100).toFixed(1)) : 0;
+    const champ =
+      showcaseState.modelsComparison.find((m: any) => m.status === 'CHAMPION') ||
+      showcaseState.modelsComparison[0];
+
+    return {
+      status: 'STRESS_TEST_COMPLETED',
+      portfolio_size: snaps.length,
+      model_version: champ?.model_name || 'LightGBM-Research-v2.0',
+      scenario: {
+        income_shock_pct: incShock,
+        expense_inflation_pct: expInf,
+        lgd_pct: lgdPct,
+        base_ead_idr: baseEad,
+      },
+      ifrs9_ecl: {
+        formula: 'ECL = SUM(PD_i * LGD * EAD_i)',
+        total_exposure_idr: Math.round(baseEad * n),
+        baseline_ecl_idr: Math.round(baseEcl),
+        stressed_ecl_idr: Math.round(stressEcl),
+        ecl_delta_idr: eclDelta,
+        ecl_delta_pct: eclDeltaPct,
+        baseline_avg_pd: Number((basePdSum / n).toFixed(4)),
+        stressed_avg_pd: Number((stressPdSum / n).toFixed(4)),
+        downgraded_customers: downgraded,
+      },
+      tier_distribution: {
+        baseline: baseTiers,
+        stressed: stressTiers,
+      },
+      disclaimer: 'Non-destructive IFRS-9 ECL stress test in Portfolio Showcase mode.',
+    };
+  }
+
   if (endpoint.startsWith('/monitoring/timeline/')) {
     const custId = endpoint.split('/')[3];
     const customer =
@@ -1150,10 +1337,35 @@ export function handleMockFallback(endpoint: string, options?: RequestInit): any
   }
 
   // 10. Fairness
+  if (endpoint.startsWith('/fairness/evaluate-all') && method === 'POST') {
+    showcaseState.fairnessAllEvaluated = true;
+    showcaseState.auditLogs = [
+      {
+        id: `aud-${Date.now()}`,
+        action_type: 'FAIRNESS_AUDITED',
+        entity_name: 'credit_assessments',
+        entity_id: 'cohorts-ABC',
+        actor: 'FAIRNESS_AUDIT_ENGINE',
+        details: JSON.stringify({ newly_assessed_customers: 5, is_fallback: false, assessed_cohorts_count: 3 }),
+        timestamp: new Date().toISOString(),
+      },
+      ...showcaseState.auditLogs,
+    ];
+  }
+
   if (endpoint.startsWith('/fairness')) {
+    const isFb = !showcaseState.fairnessAllEvaluated;
     return {
       audit_version: 'Fairness-Research-Audit-v2.0',
-      evaluated_model: 'LightGBM-Research-v2.0',
+      evaluated_model:
+        showcaseState.modelsComparison.find((m: any) => m.status === 'CHAMPION')?.model_name ||
+        'LightGBM-Research-v2.0',
+      is_fallback: isFb,
+      assessed_cohorts_count: isFb ? 2 : 3,
+      missing_cohorts: isFb ? ['Group_C'] : [],
+      fallback_reason: isFb
+        ? 'Showcase starts with 2/3 cohorts assessed. Click "Evaluate All Cohorts Now" to run batch evaluation across all cohorts.'
+        : null,
       cohort_metrics: [
         {
           cohort: 'Group_A (Audit Cohort 1)',
@@ -1478,6 +1690,8 @@ export const api = {
   getModels: () => fetchApi<any>('/models'),
   trainModel: (params: { algorithm: string; dataset_id?: string; hyperparameters?: any; random_seed?: number }) =>
     fetchApi<any>('/models/train', { method: 'POST', body: JSON.stringify(params) }),
+  predictCounterfactual: (payload: { features: Record<string, number>; model_type?: string }) =>
+    fetchApi<any>('/models/predict', { method: 'POST', body: JSON.stringify(payload) }),
   compareModels: () => fetchApi<any>('/models/compare'),
   activateModel: (versionId: string) =>
     fetchApi<any>(`/models/${encodeURIComponent(versionId)}/activate`, { method: 'POST' }),
@@ -1502,18 +1716,29 @@ export const api = {
 
   // XAI
   getShapWorkspace: (assessmentId: string) => fetchApi<any>(`/xai/shap/${assessmentId}`),
+  computeRecourse: (payload: { features: Record<string, number>; target_pd?: number }) =>
+    fetchApi<any>('/xai/recourse', { method: 'POST', body: JSON.stringify(payload) }),
 
   // Dynamic Monitoring & Drift
   getMonitoringEvents: (customerId?: string) =>
     fetchApi<any>(`/monitoring/events?${customerId ? `customer_id=${customerId}` : ''}`),
   simulateTemporalEvent: (params: { customer_id: string; event_type: string; magnitude_pct?: number }) =>
     fetchApi<any>('/monitoring/simulate', { method: 'POST', body: JSON.stringify(params) }),
+  runPortfolioStress: (params: {
+    income_shock_pct: number;
+    expense_inflation_pct: number;
+    lgd_pct: number;
+    base_ead_idr: number;
+  }) =>
+    fetchApi<any>('/monitoring/portfolio-stress', { method: 'POST', body: JSON.stringify(params) }),
   getMonitoringTimeline: (customerId: string) =>
     fetchApi<any>(`/monitoring/timeline/${customerId}`),
   getDriftReport: () => fetchApi<any>('/monitoring/drift'),
 
   // Fairness & Validation
   getFairnessReport: () => fetchApi<any>('/fairness/report'),
+  evaluateAllFairnessCohorts: () =>
+    fetchApi<any>('/fairness/evaluate-all', { method: 'POST' }),
 
   // Experiments
   getExperiments: () => fetchApi<any>('/experiments'),
