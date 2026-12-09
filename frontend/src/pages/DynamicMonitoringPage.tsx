@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { api } from '../api/client';
-import { Activity, Play, TrendingUp, AlertTriangle, ShieldCheck, RefreshCw, BarChart2 } from 'lucide-react';
+import { Activity, Play, TrendingUp, AlertTriangle, ShieldCheck, RefreshCw, BarChart2, Layers } from 'lucide-react';
 import { SyntheticCustomer } from '../types';
 
 export const DynamicMonitoringPage: React.FC = () => {
@@ -14,6 +14,14 @@ export const DynamicMonitoringPage: React.FC = () => {
   const [timelineData, setTimelineData] = useState<any>(null);
   const [driftReport, setDriftReport] = useState<any>(null);
   const [loading, setLoading] = useState(true);
+
+  // Portfolio Macro Stress & IFRS-9 ECL state
+  const [incomeShockPct, setIncomeShockPct] = useState(25);
+  const [expenseInflationPct, setExpenseInflationPct] = useState(18);
+  const [lgdPct, setLgdPct] = useState(45);
+  const [baseEadIdr, setBaseEadIdr] = useState(50000000);
+  const [runningStress, setRunningStress] = useState(false);
+  const [stressResult, setStressResult] = useState<any>(null);
 
   const loadData = async () => {
     try {
@@ -67,6 +75,24 @@ export const DynamicMonitoringPage: React.FC = () => {
       alert(`Simulation Error: ${err.message}`);
     } finally {
       setSimulating(false);
+    }
+  };
+
+  const handleRunPortfolioStress = async (e: React.FormEvent) => {
+    e.preventDefault();
+    try {
+      setRunningStress(true);
+      const res = await api.runPortfolioStress({
+        income_shock_pct: incomeShockPct,
+        expense_inflation_pct: expenseInflationPct,
+        lgd_pct: lgdPct,
+        base_ead_idr: baseEadIdr,
+      });
+      setStressResult(res);
+    } catch (err: any) {
+      alert(`Stress Test Error: ${err.message}`);
+    } finally {
+      setRunningStress(false);
     }
   };
 
@@ -352,6 +378,140 @@ export const DynamicMonitoringPage: React.FC = () => {
             ))}
           </div>
         </div>
+      </div>
+
+      {/* Portfolio Macro Stress Testing & IFRS-9 Expected Credit Loss (ECL) */}
+      <div
+        className="bg-slate-900 border border-indigo-500/30 rounded-xl p-5 space-y-5"
+        data-testid="portfolio-stress-panel"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 pb-3">
+          <div>
+            <h3 className="text-xs font-bold uppercase tracking-wider text-white flex items-center gap-2">
+              <Layers className="w-4 h-4 text-indigo-400" />
+              Portfolio Macro Stress Testing &amp; IFRS-9 Expected Credit Loss (ECL)
+            </h3>
+            <p className="text-[11px] text-slate-400 mt-1">
+              Computes portfolio-wide Baseline vs Stressed <code className="text-indigo-300">ECL = SUM(PD_i * LGD * EAD_i)</code> non-destructively across all customers using the active Champion model.
+            </p>
+          </div>
+          <span className="text-[10px] font-mono px-2.5 py-1 rounded bg-indigo-500/15 border border-indigo-500/30 text-indigo-300">
+            IFRS-9 Stage Sensitivity
+          </span>
+        </div>
+
+        <form onSubmit={handleRunPortfolioStress} className="grid grid-cols-1 md:grid-cols-5 gap-4">
+          <div>
+            <label className="block text-xs font-medium text-slate-400 mb-1">Income Shock (%)</label>
+            <input
+              type="number"
+              min="0"
+              max="80"
+              value={incomeShockPct}
+              onChange={(e) => setIncomeShockPct(parseFloat(e.target.value) || 0)}
+              className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-white font-mono"
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-medium text-slate-400 mb-1">Expense Inflation (%)</label>
+            <input
+              type="number"
+              min="0"
+              max="100"
+              value={expenseInflationPct}
+              onChange={(e) => setExpenseInflationPct(parseFloat(e.target.value) || 0)}
+              className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-white font-mono"
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-medium text-slate-400 mb-1">Assumed LGD (%)</label>
+            <input
+              type="number"
+              min="5"
+              max="100"
+              value={lgdPct}
+              onChange={(e) => setLgdPct(parseFloat(e.target.value) || 45)}
+              className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-white font-mono"
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-medium text-slate-400 mb-1">Base EAD / Customer (IDR)</label>
+            <input
+              type="number"
+              step="5000000"
+              min="1000000"
+              value={baseEadIdr}
+              onChange={(e) => setBaseEadIdr(parseFloat(e.target.value) || 50000000)}
+              className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-white font-mono"
+            />
+          </div>
+          <div className="flex items-end">
+            <button
+              type="submit"
+              data-testid="run-portfolio-stress-btn"
+              disabled={runningStress}
+              className="w-full px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white text-xs font-semibold flex items-center justify-center gap-2 shadow transition-all"
+            >
+              {runningStress ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <Play className="w-3.5 h-3.5" />}
+              {runningStress ? 'Running ECL...' : 'Run Stress & ECL'}
+            </button>
+          </div>
+        </form>
+
+        {stressResult && (
+          <div className="space-y-4 font-mono text-xs" data-testid="portfolio-stress-result">
+            <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+              <div className="p-3.5 rounded-lg bg-slate-950 border border-slate-800">
+                <span className="text-[10px] text-slate-500 uppercase">Baseline ECL</span>
+                <p className="text-base font-bold text-slate-200 mt-1">
+                  Rp {Math.round(stressResult.ifrs9_ecl.baseline_ecl_idr).toLocaleString()}
+                </p>
+                <span className="text-[10px] text-slate-400">
+                  Avg PD: {(stressResult.ifrs9_ecl.baseline_avg_pd * 100).toFixed(2)}%
+                </span>
+              </div>
+              <div className="p-3.5 rounded-lg bg-slate-950 border border-rose-500/30">
+                <span className="text-[10px] text-slate-500 uppercase">Stressed ECL</span>
+                <p className="text-base font-bold text-rose-300 mt-1">
+                  Rp {Math.round(stressResult.ifrs9_ecl.stressed_ecl_idr).toLocaleString()}
+                </p>
+                <span className="text-[10px] text-rose-400">
+                  Avg PD: {(stressResult.ifrs9_ecl.stressed_avg_pd * 100).toFixed(2)}%
+                </span>
+              </div>
+              <div className="p-3.5 rounded-lg bg-slate-950 border border-amber-500/30">
+                <span className="text-[10px] text-slate-500 uppercase">IFRS-9 ECL Uplift</span>
+                <p className="text-base font-bold text-amber-300 mt-1">
+                  +Rp {Math.round(stressResult.ifrs9_ecl.ecl_delta_idr).toLocaleString()}
+                </p>
+                <span className="text-[10px] text-amber-400">
+                  {stressResult.ifrs9_ecl.ecl_delta_pct >= 0 ? '+' : ''}
+                  {stressResult.ifrs9_ecl.ecl_delta_pct}% vs Baseline
+                </span>
+              </div>
+              <div className="p-3.5 rounded-lg bg-slate-950 border border-slate-800">
+                <span className="text-[10px] text-slate-500 uppercase">Tier Downgrades</span>
+                <p className="text-base font-bold text-white mt-1">
+                  {stressResult.ifrs9_ecl.downgraded_customers} / {stressResult.portfolio_size}
+                </p>
+                <span className="text-[10px] text-slate-400">Customers migrated up risk</span>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+              {(['LOW', 'MODERATE', 'HIGH', 'VERY_HIGH'] as const).map((tier) => (
+                <div key={tier} className="p-3 rounded-lg bg-slate-950 border border-slate-800 flex items-center justify-between">
+                  <span className="text-[11px] font-bold text-slate-300">{tier}</span>
+                  <span className="text-[11px]">
+                    <span className="text-slate-400">{stressResult.tier_distribution.baseline[tier] ?? 0}</span>
+                    <span className="mx-1 text-slate-600">-&gt;</span>
+                    <strong className="text-amber-300">{stressResult.tier_distribution.stressed[tier] ?? 0}</strong>
+                  </span>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );

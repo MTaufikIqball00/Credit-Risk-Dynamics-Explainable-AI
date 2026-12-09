@@ -1,25 +1,39 @@
 import React, { useEffect, useState } from 'react';
 import { api } from '../api/client';
-import { Scale, ShieldCheck, AlertTriangle, Info, CheckCircle2 } from 'lucide-react';
+import { Scale, ShieldCheck, AlertTriangle, Info, CheckCircle2, Play, RefreshCw } from 'lucide-react';
 
 export const FairnessValidationPage: React.FC = () => {
   const [report, setReport] = useState<any>(null);
   const [loading, setLoading] = useState(true);
+  const [evaluatingAll, setEvaluatingAll] = useState(false);
+
+  const loadFairness = async () => {
+    try {
+      setLoading(true);
+      const res = await api.getFairnessReport();
+      setReport(res);
+    } catch (e) {
+      console.error(e);
+    } finally {
+      setLoading(false);
+    }
+  };
 
   useEffect(() => {
-    const loadFairness = async () => {
-      try {
-        setLoading(true);
-        const res = await api.getFairnessReport();
-        setReport(res);
-      } catch (e) {
-        console.error(e);
-      } finally {
-        setLoading(false);
-      }
-    };
     loadFairness();
   }, []);
+
+  const handleEvaluateAll = async () => {
+    try {
+      setEvaluatingAll(true);
+      const res = await api.evaluateAllFairnessCohorts();
+      setReport(res);
+    } catch (e: any) {
+      alert(`Cohort evaluation error: ${e.message}`);
+    } finally {
+      setEvaluatingAll(false);
+    }
+  };
 
   return (
     <div className="space-y-6">
@@ -36,12 +50,49 @@ export const FairnessValidationPage: React.FC = () => {
           </p>
         </div>
 
-        <div className="flex items-center gap-2 text-xs font-mono bg-slate-950 p-2.5 rounded-lg border border-slate-800 shrink-0">
-          <ShieldCheck className="w-4 h-4 text-emerald-400" />
-          <span className="text-slate-400">4/5ths Rule:</span>
-          <span className="text-emerald-300 font-semibold">Compliant in Simulation</span>
+        <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+          <div className="flex items-center gap-2 text-xs font-mono bg-slate-950 p-2.5 rounded-lg border border-slate-800">
+            <ShieldCheck className="w-4 h-4 text-emerald-400" />
+            <span className="text-slate-400">4/5ths Rule:</span>
+            <span className="text-emerald-300 font-semibold">
+              {report?.parity_audit?.four_fifths_rule_status === 'DISPARITY_DETECTED'
+                ? 'Disparity Detected'
+                : 'Compliant in Simulation'}
+            </span>
+          </div>
+          <button
+            type="button"
+            data-testid="evaluate-all-cohorts-btn"
+            disabled={evaluatingAll}
+            onClick={handleEvaluateAll}
+            className="px-3.5 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white text-xs font-semibold flex items-center gap-1.5 shadow transition-all"
+          >
+            {evaluatingAll ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <Play className="w-3.5 h-3.5" />}
+            {evaluatingAll ? 'Scoring Cohorts...' : 'Evaluate All Cohorts Now'}
+          </button>
         </div>
       </div>
+
+      {/* Fallback Benchmark Transparency Notice */}
+      {report?.is_fallback && (
+        <div
+          className="p-4 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-200 text-xs flex flex-wrap items-center justify-between gap-3"
+          data-testid="fairness-fallback-banner"
+        >
+          <div className="flex items-start gap-2.5">
+            <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+            <div>
+              <span className="font-bold text-amber-300">
+                Reference Fallback Benchmark Shown ({report.assessed_cohorts_count ?? 0}/3 cohorts scored)
+              </span>
+              <p className="text-[11px] text-amber-200/80 mt-0.5">
+                {report.fallback_reason ||
+                  'All 3 synthetic cohorts require persisted assessments to compute live model disparity metrics.'}
+              </p>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Cohort Metric Cards */}
       <div className="grid grid-cols-1 md:grid-cols-3 gap-5">

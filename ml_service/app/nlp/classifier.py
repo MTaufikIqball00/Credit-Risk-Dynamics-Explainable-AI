@@ -1,7 +1,10 @@
 import re
+import time
 from typing import List, Dict, Any, Tuple
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.linear_model import LogisticRegression
+from sklearn.svm import LinearSVC
+from sklearn.calibration import CalibratedClassifierCV
 from sklearn.pipeline import Pipeline, FeatureUnion
 from sklearn.model_selection import train_test_split
 from sklearn.metrics import classification_report, confusion_matrix
@@ -309,6 +312,80 @@ class TransactionNLPClassifier:
             "confusion_matrix": cm,
             "sample_size": len(X_val),
             "train_size": len(X_train),
+        }
+
+    def compare_models(self) -> Dict[str, Any]:
+        """Benchmarks two real scikit-learn NLP pipelines on the same disjoint 25% stratified split."""
+        texts = [self.clean_text(item[0]) for item in TRAINING_CORPUS]
+        labels = [item[1] for item in TRAINING_CORPUS]
+        X_train, X_val, y_train, y_val = train_test_split(
+            texts, labels, test_size=0.25, stratify=labels, random_state=42
+        )
+
+        # Architecture 1: Hybrid Word (1-2) + Char_WB (3-5) TF-IDF + L2 Logistic Regression
+        pipe_logreg = _build_nlp_pipeline()
+        pipe_logreg.fit(X_train, y_train)
+        t0 = time.perf_counter()
+        pred_logreg = pipe_logreg.predict(X_val)
+        lat_logreg_ms = round(((time.perf_counter() - t0) * 1000.0) / max(len(X_val), 1), 3)
+        rep_logreg = classification_report(
+            y_val, pred_logreg, labels=CATEGORIES, output_dict=True, zero_division=0
+        )
+        acc_logreg = round(float(np.mean([yt == yp for yt, yp in zip(y_val, pred_logreg)])), 4)
+        f1_logreg = round(float(rep_logreg["macro avg"]["f1-score"]), 4)
+
+        # Architecture 2: Subword Char_WB (2-5) TF-IDF + Calibrated LinearSVC
+        subword_vec = TfidfVectorizer(
+            analyzer="char_wb",
+            ngram_range=(2, 5),
+            min_df=1,
+            sublinear_tf=True,
+            lowercase=True,
+        )
+        pipe_svc = Pipeline(
+            [
+                ("tfidf", subword_vec),
+                ("clf", CalibratedClassifierCV(LinearSVC(C=1.0, dual="auto", random_state=42), cv=3)),
+            ]
+        )
+        pipe_svc.fit(X_train, y_train)
+        t1 = time.perf_counter()
+        pred_svc = pipe_svc.predict(X_val)
+        lat_svc_ms = round(((time.perf_counter() - t1) * 1000.0) / max(len(X_val), 1), 3)
+        rep_svc = classification_report(
+            y_val, pred_svc, labels=CATEGORIES, output_dict=True, zero_division=0
+        )
+        acc_svc = round(float(np.mean([yt == yp for yt, yp in zip(y_val, pred_svc)])), 4)
+        f1_svc = round(float(rep_svc["macro avg"]["f1-score"]), 4)
+
+        return {
+            "models": [
+                {
+                    "id": "tfidf-wordchar-logreg-v2.1",
+                    "name": "Hybrid Word+Char TF-IDF + L2 Logistic Regression",
+                    "architecture": "Scikit-Learn FeatureUnion (Word 1-2 + Char_WB 3-5) + L2 LogisticRegression",
+                    "status": "ACTIVE_PRODUCTION_RESEARCH",
+                    "categories_count": len(CATEGORIES),
+                    "supported_languages": ["id", "en"],
+                    "f1_macro": f1_logreg,
+                    "accuracy": acc_logreg,
+                    "latency_ms": max(lat_logreg_ms, 0.05),
+                    "eval_samples": len(X_val),
+                },
+                {
+                    "id": "tfidf-subword-linearsvc-v2.1",
+                    "name": "Subword Char_WB TF-IDF + Calibrated LinearSVC",
+                    "architecture": "Scikit-Learn Char_WB 2-5 TF-IDF + 3-Fold Calibrated LinearSVC (Platt Scaling)",
+                    "status": "BENCHMARK_CHALLENGER",
+                    "categories_count": len(CATEGORIES),
+                    "supported_languages": ["id", "en"],
+                    "f1_macro": f1_svc,
+                    "accuracy": acc_svc,
+                    "latency_ms": max(lat_svc_ms, 0.05),
+                    "eval_samples": len(X_val),
+                },
+            ],
+            "evaluation_note": f"Measured live on identical 25% stratified holdout split (N={len(X_val)}, 0% train overlap). No heavyweight Transformer weights claimed without runtime GPU inference.",
         }
 
 

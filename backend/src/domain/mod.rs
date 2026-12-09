@@ -111,6 +111,10 @@ pub struct CreditAssessment {
     pub risk_category: String,
     pub recommendation: String,
     pub uncertainty_score: f64,
+    #[serde(default)]
+    pub pd_interval_low: f64,
+    #[serde(default)]
+    pub pd_interval_high: f64,
     pub data_completeness: f64,
     pub review_status: String,
     pub reviewer_notes: Option<String>,

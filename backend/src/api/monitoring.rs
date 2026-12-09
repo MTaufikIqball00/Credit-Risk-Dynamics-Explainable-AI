@@ -490,8 +490,8 @@ pub async fn simulate_temporal_event(
     let new_assessment_id = Uuid::new_v4().to_string();
     sqlx::query(
         r#"
-        INSERT INTO credit_assessments (id, customer_id, feature_snapshot_id, model_version_id, probability_of_default, risk_category, recommendation, uncertainty_score, data_completeness, review_status, reviewer_notes, override_reason, assessed_at, is_synthetic)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING_REVIEW', NULL, NULL, ?, 1)
+        INSERT INTO credit_assessments (id, customer_id, feature_snapshot_id, model_version_id, probability_of_default, risk_category, recommendation, uncertainty_score, pd_interval_low, pd_interval_high, data_completeness, review_status, reviewer_notes, override_reason, assessed_at, is_synthetic)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING_REVIEW', NULL, NULL, ?, 1)
         "#,
     )
     .bind(&new_assessment_id)
@@ -502,6 +502,8 @@ pub async fn simulate_temporal_event(
     .bind(&ml_resp.risk_category)
     .bind(&ml_resp.recommendation)
     .bind(ml_resp.uncertainty_score)
+    .bind(ml_resp.pd_interval_low)
+    .bind(ml_resp.pd_interval_high)
     .bind(new_features.data_completeness_score)
     .bind(now.to_rfc3339())
     .execute(&state.pool)
@@ -765,4 +767,200 @@ pub async fn get_drift_report(State(state): State<Arc<AppState>>) -> impl IntoRe
         },
         "disclaimer": "PSI computed on synthetic customer distributions. Real-world drift requires non-synthetic temporal baselines."
     }))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PortfolioStressRequest {
+    pub income_shock_pct: Option<f64>,
+    pub expense_inflation_pct: Option<f64>,
+    pub lgd_pct: Option<f64>,
+    pub base_ead_idr: Option<f64>,
+}
+
+fn risk_tier_of(pd: f64) -> &'static str {
+    if pd < 0.12 {
+        "LOW"
+    } else if pd < 0.35 {
+        "MODERATE"
+    } else if pd < 0.65 {
+        "HIGH"
+    } else {
+        "VERY_HIGH"
+    }
+}
+
+pub async fn run_portfolio_stress(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<PortfolioStressRequest>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let inc_shock_pct = payload.income_shock_pct.unwrap_or(20.0).clamp(0.0, 80.0);
+    let exp_inf_pct = payload.expense_inflation_pct.unwrap_or(15.0).clamp(0.0, 100.0);
+    let lgd_pct = payload.lgd_pct.unwrap_or(45.0).clamp(5.0, 100.0);
+    let base_ead = payload.base_ead_idr.unwrap_or(50_000_000.0).clamp(1_000_000.0, 10_000_000_000.0);
+
+    let snapshots: Vec<FeatureSnapshot> = sqlx::query_as(
+        r#"
+        SELECT fs.*
+        FROM feature_snapshots fs
+        INNER JOIN (
+            SELECT customer_id, MAX(created_at) AS max_ts
+            FROM feature_snapshots
+            GROUP BY customer_id
+        ) latest ON fs.customer_id = latest.customer_id AND fs.created_at = latest.max_ts
+        ORDER BY fs.customer_id ASC
+        LIMIT 300
+        "#,
+    )
+    .fetch_all(&state.pool)
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    if snapshots.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "No feature snapshots available to run portfolio stress test.".to_string(),
+        ));
+    }
+
+    let inc_scale = 1.0 - (inc_shock_pct / 100.0);
+    let exp_scale = 1.0 + (exp_inf_pct / 100.0);
+
+    let mut base_rows = Vec::with_capacity(snapshots.len());
+    let mut stressed_rows = Vec::with_capacity(snapshots.len());
+
+    for s in &snapshots {
+        let mut base_map = serde_json::Map::new();
+        base_map.insert("avg_monthly_income".to_string(), json!(s.avg_monthly_income));
+        base_map.insert("income_variability".to_string(), json!(s.income_variability));
+        base_map.insert("monthly_expense".to_string(), json!(s.monthly_expense));
+        base_map.insert("net_cash_flow".to_string(), json!(s.net_cash_flow));
+        base_map.insert("avg_balance".to_string(), json!(s.avg_balance));
+        base_map.insert("cash_flow_volatility".to_string(), json!(s.cash_flow_volatility));
+        base_map.insert("expense_to_income_ratio".to_string(), json!(s.expense_to_income_ratio));
+        base_map.insert("recurring_payment_consistency".to_string(), json!(s.recurring_payment_consistency));
+        base_map.insert("utility_regularity_score".to_string(), json!(s.utility_regularity_score));
+        base_map.insert("payment_burden_ratio".to_string(), json!(s.payment_burden_ratio));
+        base_map.insert("transaction_frequency".to_string(), json!(s.transaction_frequency));
+        base_map.insert("data_completeness_score".to_string(), json!(s.data_completeness_score));
+        base_rows.push(base_map);
+
+        let stressed_inc = (s.avg_monthly_income * inc_scale).max(100_000.0);
+        let stressed_exp = (s.monthly_expense * exp_scale).max(0.0);
+        let implied_obligation = s.payment_burden_ratio * s.avg_monthly_income;
+        let stressed_eti = (stressed_exp / stressed_inc).min(2.5);
+        let stressed_pbr = (implied_obligation / stressed_inc).min(2.0);
+        let stressed_cf = stressed_inc - stressed_exp;
+        let stressed_bal = (s.avg_balance * (1.0 - (inc_shock_pct / 200.0))).max(25_000.0);
+
+        let mut stress_map = serde_json::Map::new();
+        stress_map.insert("avg_monthly_income".to_string(), json!(stressed_inc));
+        stress_map.insert("income_variability".to_string(), json!((s.income_variability * (1.0 + inc_shock_pct / 200.0)).min(2.0)));
+        stress_map.insert("monthly_expense".to_string(), json!(stressed_exp));
+        stress_map.insert("net_cash_flow".to_string(), json!(stressed_cf));
+        stress_map.insert("avg_balance".to_string(), json!(stressed_bal));
+        stress_map.insert("cash_flow_volatility".to_string(), json!((s.cash_flow_volatility * (1.0 + exp_inf_pct / 200.0)).min(3.0)));
+        stress_map.insert("expense_to_income_ratio".to_string(), json!(stressed_eti));
+        stress_map.insert("recurring_payment_consistency".to_string(), json!(s.recurring_payment_consistency));
+        stress_map.insert("utility_regularity_score".to_string(), json!(s.utility_regularity_score));
+        stress_map.insert("payment_burden_ratio".to_string(), json!(stressed_pbr));
+        stress_map.insert("transaction_frequency".to_string(), json!(s.transaction_frequency));
+        stress_map.insert("data_completeness_score".to_string(), json!(s.data_completeness_score));
+        stressed_rows.push(stress_map);
+    }
+
+    let champion = crate::api::models::get_active_champion(&state.pool).await;
+    let base_pred = state
+        .ml_client
+        .predict_batch(base_rows, Some(champion.algorithm.clone()))
+        .await;
+    let stress_pred = state
+        .ml_client
+        .predict_batch(stressed_rows, Some(champion.algorithm.clone()))
+        .await;
+
+    let lgd = lgd_pct / 100.0;
+    let n = snapshots.len() as f64;
+    let mut base_tiers: HashMap<&str, i64> = HashMap::from([
+        ("LOW", 0),
+        ("MODERATE", 0),
+        ("HIGH", 0),
+        ("VERY_HIGH", 0),
+    ]);
+    let mut stress_tiers: HashMap<&str, i64> = HashMap::from([
+        ("LOW", 0),
+        ("MODERATE", 0),
+        ("HIGH", 0),
+        ("VERY_HIGH", 0),
+    ]);
+
+    let tier_rank = |t: &str| match t {
+        "LOW" => 0,
+        "MODERATE" => 1,
+        "HIGH" => 2,
+        _ => 3,
+    };
+
+    let mut base_ecl = 0.0_f64;
+    let mut stress_ecl = 0.0_f64;
+    let mut base_pd_sum = 0.0_f64;
+    let mut stress_pd_sum = 0.0_f64;
+    let mut downgraded = 0_i64;
+
+    for (bp, sp) in base_pred
+        .probabilities
+        .iter()
+        .zip(stress_pred.probabilities.iter())
+    {
+        let b_pd = bp.clamp(0.0, 1.0);
+        let s_pd = sp.clamp(0.0, 1.0);
+        base_pd_sum += b_pd;
+        stress_pd_sum += s_pd;
+        base_ecl += b_pd * lgd * base_ead;
+        stress_ecl += s_pd * lgd * base_ead;
+
+        let bt = risk_tier_of(b_pd);
+        let st = risk_tier_of(s_pd);
+        *base_tiers.entry(bt).or_insert(0) += 1;
+        *stress_tiers.entry(st).or_insert(0) += 1;
+        if tier_rank(st) > tier_rank(bt) {
+            downgraded += 1;
+        }
+    }
+
+    let base_avg_pd = ((base_pd_sum / n) * 10000.0).round() / 10000.0;
+    let stress_avg_pd = ((stress_pd_sum / n) * 10000.0).round() / 10000.0;
+    let ecl_delta = (stress_ecl - base_ecl).round();
+    let ecl_delta_pct = if base_ecl > 1e-6 {
+        (((stress_ecl - base_ecl) / base_ecl) * 1000.0).round() / 10.0
+    } else {
+        0.0
+    };
+
+    Ok(Json(json!({
+        "status": "STRESS_TEST_COMPLETED",
+        "portfolio_size": snapshots.len(),
+        "model_version": champion.version_tag,
+        "scenario": {
+            "income_shock_pct": inc_shock_pct,
+            "expense_inflation_pct": exp_inf_pct,
+            "lgd_pct": lgd_pct,
+            "base_ead_idr": base_ead
+        },
+        "ifrs9_ecl": {
+            "formula": "ECL = SUM(PD_i * LGD * EAD_i)",
+            "total_exposure_idr": (base_ead * n).round(),
+            "baseline_ecl_idr": base_ecl.round(),
+            "stressed_ecl_idr": stress_ecl.round(),
+            "ecl_delta_idr": ecl_delta,
+            "ecl_delta_pct": ecl_delta_pct,
+            "baseline_avg_pd": base_avg_pd,
+            "stressed_avg_pd": stress_avg_pd,
+            "downgraded_customers": downgraded
+        },
+        "tier_distribution": {
+            "baseline": base_tiers,
+            "stressed": stress_tiers
+        },
+        "disclaimer": "Non-destructive macro sensitivity & IFRS-9 ECL simulation over synthetic research portfolios."
+    })))
 }

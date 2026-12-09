@@ -291,6 +291,30 @@ async fn build_oot_matrices(
 }
 
 #[derive(Debug, Deserialize)]
+pub struct PredictCounterfactualRequest {
+    pub customer_id: Option<String>,
+    pub features: serde_json::Map<String, serde_json::Value>,
+    pub model_type: Option<String>,
+}
+
+pub async fn predict_counterfactual(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<PredictCounterfactualRequest>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let champion = get_active_champion(&state.pool).await;
+    let model = payload.model_type.unwrap_or(champion.algorithm);
+    let cid = payload
+        .customer_id
+        .unwrap_or_else(|| "what-if-counterfactual".to_string());
+    let res = state
+        .ml_client
+        .predict_risk(&cid, payload.features, Some(model))
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    Ok(Json(json!(res)))
+}
+
+#[derive(Debug, Deserialize)]
 pub struct TrainModelRequest {
     pub algorithm: String, // "LightGBM", "XGBoost", "Baseline_LogReg"
     pub dataset_id: Option<String>,

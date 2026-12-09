@@ -36,6 +36,19 @@ pub async fn init_pool(
     // Run migrations directly
     let migration_sql = include_str!("../../migrations/20261104_init.sql");
     sqlx::raw_sql(migration_sql).execute(&pool).await?;
+
+    // Idempotent column upgrades for existing pre-v2.0 SQLite databases
+    let _ = sqlx::query(
+        "ALTER TABLE credit_assessments ADD COLUMN pd_interval_low REAL NOT NULL DEFAULT 0.0",
+    )
+    .execute(&pool)
+    .await;
+    let _ = sqlx::query(
+        "ALTER TABLE credit_assessments ADD COLUMN pd_interval_high REAL NOT NULL DEFAULT 0.0",
+    )
+    .execute(&pool)
+    .await;
+
     info!("Applied database schema migrations successfully");
 
     Ok(pool)

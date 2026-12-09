@@ -202,6 +202,12 @@ export const CreditAssessmentPage: React.FC<CreditAssessmentPageProps> = ({
                 <p className="text-2xl font-extrabold text-white mt-1">
                   {(activeAssessmentResult.output.probability_of_default * 100).toFixed(1)}%
                 </p>
+                {typeof activeAssessmentResult.output.pd_interval_high === 'number' &&
+                  activeAssessmentResult.output.pd_interval_high > 0 && (
+                    <span className="text-[10px] text-cyan-400">
+                      90% Conformal CI: [{(activeAssessmentResult.output.pd_interval_low * 100).toFixed(1)}% – {(activeAssessmentResult.output.pd_interval_high * 100).toFixed(1)}%]
+                    </span>
+                  )}
               </div>
 
               <div>

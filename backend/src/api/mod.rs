@@ -66,6 +66,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         // Credit Risk Modeling & Comparison
         .route("/api/models", get(models::list_models))
         .route("/api/models/train", post(models::train_model))
+        .route("/api/models/predict", post(models::predict_counterfactual))
         .route("/api/models/compare", get(models::compare_models))
         .route(
             "/api/models/:version_id/activate",
@@ -87,6 +88,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         )
         // Explainable AI Workspace
         .route("/api/xai/shap/:assessment_id", get(xai::get_shap_workspace))
+        .route("/api/xai/recourse", post(xai::compute_recourse))
         // Dynamic Risk Monitoring & Drift
         .route(
             "/api/monitoring/events",
@@ -97,12 +99,20 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             post(monitoring::simulate_temporal_event),
         )
         .route(
+            "/api/monitoring/portfolio-stress",
+            post(monitoring::run_portfolio_stress),
+        )
+        .route(
             "/api/monitoring/timeline/:customer_id",
             get(monitoring::get_monitoring_timeline),
         )
         .route("/api/monitoring/drift", get(monitoring::get_drift_report))
         // Fairness & Research Validation
         .route("/api/fairness/report", get(fairness::get_fairness_report))
+        .route(
+            "/api/fairness/evaluate-all",
+            post(fairness::evaluate_all_cohorts),
+        )
         // Experiments History
         .route("/api/experiments", get(experiments::list_experiments))
         // Autonomous QA & Empirical Audit Engine

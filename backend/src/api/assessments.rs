@@ -54,10 +54,18 @@ pub async fn evaluate_customer(
     Path(customer_id): Path<String>,
     State(state): State<Arc<AppState>>,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let val = evaluate_customer_core(&state, &customer_id).await?;
+    Ok(Json(val))
+}
+
+pub async fn evaluate_customer_core(
+    state: &AppState,
+    customer_id: &str,
+) -> Result<serde_json::Value, (StatusCode, String)> {
     // 1. Get customer
     let customer: SyntheticCustomer =
         sqlx::query_as("SELECT * FROM synthetic_customers WHERE id = ?")
-            .bind(&customer_id)
+            .bind(customer_id)
             .fetch_optional(&state.pool)
             .await
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
@@ -67,7 +75,7 @@ pub async fn evaluate_customer(
     let snapshot: FeatureSnapshot = sqlx::query_as(
         "SELECT * FROM feature_snapshots WHERE customer_id = ? ORDER BY snapshot_date DESC LIMIT 1",
     )
-    .bind(&customer_id)
+    .bind(customer_id)
     .fetch_optional(&state.pool)
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
@@ -127,7 +135,7 @@ pub async fn evaluate_customer(
     let champion = crate::api::models::get_active_champion(&state.pool).await;
     let ml_result = state
         .ml_client
-        .predict_risk(&customer_id, feature_map, Some(champion.algorithm.clone()))
+        .predict_risk(customer_id, feature_map, Some(champion.algorithm.clone()))
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
 
@@ -139,7 +147,7 @@ pub async fn evaluate_customer(
         r#"
         INSERT OR IGNORE INTO model_registry (id, name, algorithm, target_variable, description, created_at)
         VALUES (?, ?, ?, 'is_defaulted', 'Active Champion research credit risk model', ?)
-        "#
+        "#,
     )
     .bind(&champion.model_id)
     .bind(format!("{} Credit Risk Model", champion.algorithm))
@@ -154,7 +162,7 @@ pub async fn evaluate_customer(
         r#"
         INSERT OR IGNORE INTO model_versions (id, model_id, version_tag, training_dataset_id, feature_schema, hyperparameters, random_seed, generator_version, artifact_path, is_active, created_at)
         VALUES (?, ?, ?, ?, '[]', '{}', 42, 'v1.2.0-research', ?, 1, ?)
-        "#
+        "#,
     )
     .bind(&active_version_id)
     .bind(&champion.model_id)
@@ -166,21 +174,23 @@ pub async fn evaluate_customer(
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
-    // 5. Store assessment
+    // 5. Store assessment including Split Conformal 90% prediction interval
     sqlx::query(
         r#"
-        INSERT INTO credit_assessments (id, customer_id, feature_snapshot_id, model_version_id, probability_of_default, risk_category, recommendation, uncertainty_score, data_completeness, review_status, reviewer_notes, override_reason, assessed_at, is_synthetic)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING_REVIEW', NULL, NULL, ?, 1)
-        "#
+        INSERT INTO credit_assessments (id, customer_id, feature_snapshot_id, model_version_id, probability_of_default, risk_category, recommendation, uncertainty_score, pd_interval_low, pd_interval_high, data_completeness, review_status, reviewer_notes, override_reason, assessed_at, is_synthetic)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING_REVIEW', NULL, NULL, ?, 1)
+        "#,
     )
     .bind(&assessment_id)
-    .bind(&customer_id)
+    .bind(customer_id)
     .bind(&snapshot.id)
     .bind(&active_version_id)
     .bind(ml_result.probability_of_default)
     .bind(&ml_result.risk_category)
     .bind(&ml_result.recommendation)
     .bind(ml_result.uncertainty_score)
+    .bind(ml_result.pd_interval_low)
+    .bind(ml_result.pd_interval_high)
     .bind(snapshot.data_completeness_score)
     .bind(&now)
     .execute(&state.pool)
@@ -198,12 +208,12 @@ pub async fn evaluate_customer(
         r#"
         INSERT INTO shap_explanations (id, assessment_id, model_version_id, customer_id, base_value, feature_contributions, global_importance_rank, disclaimer, is_synthetic, created_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, 'SHAP indicates feature attribution toward model output score, not causal impact or deterministic lending decisions.', 1, ?)
-        "#
+        "#,
     )
     .bind(&shap_id)
     .bind(&assessment_id)
     .bind(&active_version_id)
-    .bind(&customer_id)
+    .bind(customer_id)
     .bind(ml_result.base_value)
     .bind(&shap_json)
     .bind(&global_json)
@@ -218,17 +228,17 @@ pub async fn evaluate_customer(
         r#"
         INSERT INTO audit_logs (id, action_type, entity_name, entity_id, details, actor, timestamp)
         VALUES (?, 'ASSESSMENT_CREATED', 'credit_assessments', ?, ?, 'RESEARCH_RISK_ENGINE', ?)
-        "#
+        "#,
     )
     .bind(audit_id)
     .bind(&assessment_id)
-    .bind(json!({ "customer_code": customer.customer_code, "pd": ml_result.probability_of_default, "category": ml_result.risk_category }).to_string())
+    .bind(json!({ "customer_code": customer.customer_code, "pd": ml_result.probability_of_default, "pd_interval_low": ml_result.pd_interval_low, "pd_interval_high": ml_result.pd_interval_high, "category": ml_result.risk_category }).to_string())
     .bind(&now)
     .execute(&state.pool)
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
-    Ok(Json(json!({
+    Ok(json!({
         "status": "ASSESSED",
         "assessment_id": assessment_id,
         "customer": {
@@ -241,6 +251,8 @@ pub async fn evaluate_customer(
             "risk_category": ml_result.risk_category,
             "recommendation": ml_result.recommendation,
             "uncertainty_score": ml_result.uncertainty_score,
+            "pd_interval_low": ml_result.pd_interval_low,
+            "pd_interval_high": ml_result.pd_interval_high,
             "data_completeness": snapshot.data_completeness_score,
             "model_version": ml_result.model_version,
             "assessed_at": now
@@ -251,7 +263,7 @@ pub async fn evaluate_customer(
             "global_importance": ml_result.global_importance,
             "disclaimer": "SHAP demonstrates mathematical attribution, not causal relationship. Academic simulation only."
         }
-    })))
+    }))
 }
 
 pub async fn get_assessment_detail(

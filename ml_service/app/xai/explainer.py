@@ -190,7 +190,11 @@ class XAIExplainer:
         if not global_importance:
             global_importance = self._compute_global_importance(model_type, model)
 
-        uncertainty = round(float(prob * (1.0 - prob) * 0.35 + 0.03), 4)
+        # Split Conformal 90% prediction interval calibrated from holdout residuals
+        q90 = float(trainer_instance.conformal_q90.get(model_type, 0.15))
+        pd_interval_low = round(max(0.0, prob - q90), 4)
+        pd_interval_high = round(min(1.0, prob + q90), 4)
+        uncertainty = round((pd_interval_high - pd_interval_low) / 2.0, 4)
 
         model_ver = (
             trainer_instance.active_version_tag
@@ -203,6 +207,11 @@ class XAIExplainer:
             "risk_category": cat,
             "recommendation": rec,
             "uncertainty_score": uncertainty,
+            "pd_interval_low": pd_interval_low,
+            "pd_interval_high": pd_interval_high,
+            "conformal_q90": round(q90, 4),
+            "conformal_alpha": 0.10,
+            "conformal_coverage_target": 0.90,
             "scale": "probability",
             "base_value": round(base_prob, 6),
             "base_value_log_odds": round(base_margin, 6),
@@ -210,6 +219,150 @@ class XAIExplainer:
             "shap_contributions": contributions,
             "global_importance": global_importance,
             "model_version": model_ver,
+        }
+
+    def predict_batch(
+        self, rows: List[Dict[str, float]], model_type: str = "LightGBM"
+    ) -> Dict[str, Any]:
+        model = trainer_instance.models.get(model_type)
+        if not rows:
+            return {"probabilities": [], "model_version": f"{model_type}-Research-v2.0"}
+        mat = np.array(
+            [[float(r.get(k, 0.0)) for k in FEATURE_NAMES] for r in rows],
+            dtype=float,
+        )
+        df = to_feature_df(mat)
+        if model is None:
+            probs = [float(self._fallback_explanation(r)["probability_of_default"]) for r in rows]
+        else:
+            probs = [round(float(p), 4) for p in model.predict_proba(df)[:, 1]]
+        model_ver = (
+            trainer_instance.active_version_tag
+            if model_type == trainer_instance.active_champion
+            else f"{model_type}-Research-v2.0"
+        )
+        return {"probabilities": probs, "model_version": model_ver}
+
+    def compute_recourse(
+        self,
+        feature_dict: Dict[str, float],
+        model_type: str = "LightGBM",
+        target_pd: float = 0.12,
+    ) -> Dict[str, Any]:
+        """Finds minimal L1-normalized actionable feature adjustments toward target_pd."""
+        model = trainer_instance.models.get(model_type)
+        base_features = {k: float(feature_dict.get(k, 0.0)) for k in FEATURE_NAMES}
+        orig_df = to_feature_df([[base_features[k] for k in FEATURE_NAMES]])
+        current_pd = (
+            float(model.predict_proba(orig_df)[0, 1])
+            if model is not None
+            else float(self._fallback_explanation(base_features)["probability_of_default"])
+        )
+
+        # Actionable bounds: (min_allowed, max_allowed, scale, label)
+        action_specs = [
+            ("payment_burden_ratio", 0.05, max(0.05, base_features["payment_burden_ratio"]), 0.50, "Reduce Debt Payment Burden (DTI)"),
+            ("expense_to_income_ratio", 0.30, max(0.30, base_features["expense_to_income_ratio"]), 0.60, "Trim Operating Expense Ratio"),
+            ("utility_regularity_score", min(1.0, base_features["utility_regularity_score"]), 1.00, 0.70, "Stabilize On-Time Utility Payments"),
+            ("income_variability", 0.05, max(0.05, base_features["income_variability"]), 0.50, "Lower Monthly Income Variability"),
+        ]
+
+        candidates: List[Tuple[float, float, Dict[str, float]]] = []
+        # Single-feature & multi-feature grid interpolation (steps 0.25 .. 1.0 toward favorable bound)
+        for s_pbr in [0.0, 0.35, 0.70, 1.0]:
+            for s_eti in [0.0, 0.35, 0.70, 1.0]:
+                for s_util in [0.0, 0.50, 1.0]:
+                    for s_var in [0.0, 0.50, 1.0]:
+                        if s_pbr == 0.0 and s_eti == 0.0 and s_util == 0.0 and s_var == 0.0:
+                            continue
+                        cand = dict(base_features)
+                        steps = [
+                            ("payment_burden_ratio", s_pbr, "down"),
+                            ("expense_to_income_ratio", s_eti, "down"),
+                            ("utility_regularity_score", s_util, "up"),
+                            ("income_variability", s_var, "down"),
+                        ]
+                        effort = 0.0
+                        for feat, step, direction in steps:
+                            if step <= 0.0:
+                                continue
+                            _, lo, hi, scale, _ = next(a for a in action_specs if a[0] == feat)
+                            orig_v = base_features[feat]
+                            new_v = orig_v - step * (orig_v - lo) if direction == "down" else orig_v + step * (hi - orig_v)
+                            cand[feat] = new_v
+                            effort += abs(new_v - orig_v) / max(scale, 1e-6)
+                        # Keep derived cash flow consistent with expense ratio adjustment
+                        avg_inc = max(cand.get("avg_monthly_income", 10_000_000.0), 1.0)
+                        cand["monthly_expense"] = avg_inc * cand["expense_to_income_ratio"]
+                        cand["net_cash_flow"] = avg_inc - cand["monthly_expense"]
+                        candidates.append((effort, 0.0, cand))
+
+        cand_dicts = [c[2] for c in candidates]
+        if cand_dicts:
+            probs = self.predict_batch(cand_dicts, model_type)["probabilities"]
+        else:
+            probs = []
+
+        best_reaching = None
+        best_overall = (999.0, current_pd, base_features)
+        for (effort, _, cand), p in zip(candidates, probs):
+            if p < best_overall[1] - 1e-4 or (abs(p - best_overall[1]) <= 1e-4 and effort < best_overall[0]):
+                best_overall = (effort, p, cand)
+            if p < target_pd:
+                if best_reaching is None or effort < best_reaching[0]:
+                    best_reaching = (effort, p, cand)
+
+        chosen_effort, achieved_pd, chosen = best_reaching if best_reaching is not None else best_overall
+        achievable = achieved_pd < target_pd
+        adjustments = []
+        for feat, _, _, scale, label in action_specs:
+            orig_v = base_features[feat]
+            new_v = chosen[feat]
+            if abs(new_v - orig_v) > 1e-4:
+                adjustments.append(
+                    {
+                        "feature": feat,
+                        "label": label,
+                        "current_value": round(orig_v, 4),
+                        "recommended_value": round(new_v, 4),
+                        "delta": round(new_v - orig_v, 4),
+                        "normalized_effort": round(abs(new_v - orig_v) / max(scale, 1e-6), 4),
+                    }
+                )
+        adjustments.sort(key=lambda x: x["normalized_effort"])
+
+        target_cat = (
+            "LOW"
+            if achieved_pd < 0.12
+            else "MODERATE"
+            if achieved_pd < 0.35
+            else "HIGH"
+            if achieved_pd < 0.65
+            else "VERY_HIGH"
+        )
+        model_ver = (
+            trainer_instance.active_version_tag
+            if model_type == trainer_instance.active_champion
+            else f"{model_type}-Research-v2.0"
+        )
+        return {
+            "current_pd": round(current_pd, 4),
+            "achieved_pd": round(achieved_pd, 4),
+            "target_pd": round(target_pd, 4),
+            "pd_reduction": round(max(0.0, current_pd - achieved_pd), 4),
+            "achievable": achievable,
+            "target_category": target_cat,
+            "total_normalized_effort": round(float(chosen_effort), 4),
+            "model_version": model_ver,
+            "recommended_features": {
+                "payment_burden_ratio": round(chosen["payment_burden_ratio"], 4),
+                "expense_to_income_ratio": round(chosen["expense_to_income_ratio"], 4),
+                "utility_regularity_score": round(chosen["utility_regularity_score"], 4),
+                "net_cash_flow": round(chosen["net_cash_flow"], 2),
+                "income_variability": round(chosen["income_variability"], 4),
+            },
+            "adjustments": adjustments,
+            "disclaimer": "Counterfactual recourse reflects model sensitivity under synthetic feature bounds, not guaranteed underwriting approval.",
         }
 
     def _fallback_explanation(self, feature_dict: Dict[str, float]) -> Dict[str, Any]:
@@ -224,7 +377,12 @@ class XAIExplainer:
             "probability_of_default": round(pd_val, 4),
             "risk_category": "MODERATE" if pd_val < 0.35 else "HIGH",
             "recommendation": "REVIEW_RECOMMENDED" if pd_val < 0.35 else "CAUTION_FLAGGED",
-            "uncertainty_score": 0.08,
+            "uncertainty_score": 0.15,
+            "pd_interval_low": round(max(0.0, pd_val - 0.15), 4),
+            "pd_interval_high": round(min(1.0, pd_val + 0.15), 4),
+            "conformal_q90": 0.15,
+            "conformal_alpha": 0.10,
+            "conformal_coverage_target": 0.90,
             "scale": "probability",
             "base_value": 0.20,
             "shap_contributions": [

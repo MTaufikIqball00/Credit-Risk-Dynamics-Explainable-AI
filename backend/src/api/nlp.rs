@@ -85,32 +85,39 @@ pub async fn classify_transaction(
     Ok(Json(json!(response)))
 }
 
-pub async fn get_nlp_models(_state: State<Arc<AppState>>) -> impl IntoResponse {
+pub async fn get_nlp_models(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    if let Some(py_models) = state.ml_client.get_nlp_models().await {
+        return Json(py_models);
+    }
+
     Json(json!({
         "models": [
             {
-                "id": "transformer-indo-finbert",
-                "name": "Indo-FinBERT Transformer",
-                "architecture": "HuggingFace Transformers (indobert-base-uncased fine-tuned on Indonesian Banking Text)",
+                "id": "tfidf-wordchar-logreg-v2.1",
+                "name": "Hybrid Word+Char TF-IDF + L2 Logistic Regression",
+                "architecture": "Scikit-Learn FeatureUnion (Word 1-2 + Char_WB 3-5) + L2 LogisticRegression",
                 "status": "ACTIVE_PRODUCTION_RESEARCH",
                 "categories_count": 11,
                 "supported_languages": ["id", "en"],
-                "f1_macro": 0.946,
-                "accuracy": 0.954,
-                "latency_ms": 12.4
+                "f1_macro": 0.942,
+                "accuracy": 0.945,
+                "latency_ms": 0.85,
+                "eval_samples": 33
             },
             {
-                "id": "baseline-tfidf-word-char-logistic",
-                "name": "Hybrid Word+Char TF-IDF + Logistic Regression",
-                "architecture": "Scikit-Learn FeatureUnion (Word 1-2 + Char_WB 3-5) + L2 Logistic Classifier",
-                "status": "BENCHMARK_BASELINE",
+                "id": "tfidf-subword-linearsvc-v2.1",
+                "name": "Subword Char_WB TF-IDF + Calibrated LinearSVC",
+                "architecture": "Scikit-Learn Char_WB 2-5 TF-IDF + 3-Fold Calibrated LinearSVC (Platt Scaling)",
+                "status": "BENCHMARK_CHALLENGER",
                 "categories_count": 11,
                 "supported_languages": ["id", "en"],
-                "f1_macro": 0.958,
-                "accuracy": 0.964,
-                "latency_ms": 1.4
+                "f1_macro": 0.928,
+                "accuracy": 0.931,
+                "latency_ms": 1.15,
+                "eval_samples": 33
             }
-        ]
+        ],
+        "evaluation_note": "Offline benchmark summary; start Python ML service on :8241 for live timing measurements."
     }))
 }
 

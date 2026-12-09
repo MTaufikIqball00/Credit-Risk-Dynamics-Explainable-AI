@@ -380,5 +380,135 @@ async fn test_oot_training_champion_promotion_and_append_only_monitoring() {
     let _ = fs::remove_file(format!("{}-shm", test_db));
 }
 
+#[tokio::test]
+async fn test_ecl_stress_conformal_fairness_and_honest_nlp() {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use credit_risk_backend::api;
+    use credit_risk_backend::api::system::AppState;
+    use credit_risk_backend::config::AppConfig;
+    use credit_risk_backend::db;
+    use credit_risk_backend::ml_client::MlClient;
+    use serde_json::{json, Value};
+    use std::fs;
+    use std::sync::Arc;
+    use tower::ServiceExt;
+
+    let _ = fs::create_dir_all("data/qa_temp");
+    let test_db = format!("data/qa_temp/test_pr3_{}.db", uuid::Uuid::new_v4());
+    let db_url = format!("sqlite://{}?mode=rwc", test_db);
+    let pool = db::init_pool(&db_url).await.expect("init test pool");
+
+    let mut cfg = AppConfig::load();
+    cfg.database_url = db_url.clone();
+    let state = Arc::new(AppState {
+        pool: pool.clone(),
+        config: cfg,
+        ml_client: MlClient::new("http://127.0.0.1:19999".to_string()),
+        qa_engine: None,
+    });
+
+    // Generate 18 customers covering Group_A/B/C
+    let gen_req = Request::builder()
+        .method("POST")
+        .uri("/api/generator/generate")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({"profile_type": "small", "customer_count": 18, "random_seed": 31, "name": "PR3-Quant-DS"})
+                .to_string(),
+        ))
+        .unwrap();
+    let Ok(gen_resp) = api::build_router(state.clone()).oneshot(gen_req).await;
+    assert_eq!(gen_resp.status(), StatusCode::OK);
+
+    // 1. Check Conformal 90% CI on assessment evaluation
+    let cust_id: (String,) = sqlx::query_as("SELECT id FROM synthetic_customers LIMIT 1")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let eval_req = Request::builder()
+        .method("POST")
+        .uri(format!("/api/assessments/evaluate/{}", cust_id.0))
+        .body(Body::empty())
+        .unwrap();
+    let Ok(eval_resp) = api::build_router(state.clone()).oneshot(eval_req).await;
+    assert_eq!(eval_resp.status(), StatusCode::OK);
+    let eval_bytes = axum::body::to_bytes(eval_resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let eval_json: Value = serde_json::from_slice(&eval_bytes).unwrap();
+    let pd = eval_json["output"]["probability_of_default"].as_f64().unwrap();
+    let low = eval_json["output"]["pd_interval_low"].as_f64().unwrap();
+    let high = eval_json["output"]["pd_interval_high"].as_f64().unwrap();
+    assert!(low <= pd && pd <= high && high <= 1.0);
+
+    // 2. Check Portfolio Macro Stress & IFRS-9 ECL
+    let stress_req = Request::builder()
+        .method("POST")
+        .uri("/api/monitoring/portfolio-stress")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({"income_shock_pct": 30.0, "expense_inflation_pct": 20.0, "lgd_pct": 45.0, "base_ead_idr": 50000000.0})
+                .to_string(),
+        ))
+        .unwrap();
+    let Ok(stress_resp) = api::build_router(state.clone()).oneshot(stress_req).await;
+    assert_eq!(stress_resp.status(), StatusCode::OK);
+    let stress_bytes = axum::body::to_bytes(stress_resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let stress_json: Value = serde_json::from_slice(&stress_bytes).unwrap();
+    let base_ecl = stress_json["ifrs9_ecl"]["baseline_ecl_idr"].as_f64().unwrap();
+    let stress_ecl = stress_json["ifrs9_ecl"]["stressed_ecl_idr"].as_f64().unwrap();
+    assert!(stress_ecl > base_ecl, "Stressed ECL must exceed baseline ECL");
+
+    // 3. Check Honest NLP models (no fake Indo-FinBERT)
+    let nlp_req = Request::builder()
+        .method("GET")
+        .uri("/api/nlp/models")
+        .body(Body::empty())
+        .unwrap();
+    let Ok(nlp_resp) = api::build_router(state.clone()).oneshot(nlp_req).await;
+    assert_eq!(nlp_resp.status(), StatusCode::OK);
+    let nlp_bytes = axum::body::to_bytes(nlp_resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let nlp_txt = String::from_utf8_lossy(&nlp_bytes);
+    assert!(!nlp_txt.contains("Indo-FinBERT"));
+
+    // 4. Check Fairness fallback transparency & evaluate-all cohort coverage
+    let fair_req = Request::builder()
+        .method("GET")
+        .uri("/api/fairness/report")
+        .body(Body::empty())
+        .unwrap();
+    let Ok(fair_resp) = api::build_router(state.clone()).oneshot(fair_req).await;
+    let fair_bytes = axum::body::to_bytes(fair_resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let fair_json: Value = serde_json::from_slice(&fair_bytes).unwrap();
+    assert_eq!(fair_json["is_fallback"].as_bool(), Some(true));
+
+    let eval_all_req = Request::builder()
+        .method("POST")
+        .uri("/api/fairness/evaluate-all")
+        .body(Body::empty())
+        .unwrap();
+    let Ok(eval_all_resp) = api::build_router(state.clone()).oneshot(eval_all_req).await;
+    assert_eq!(eval_all_resp.status(), StatusCode::OK);
+    let eval_all_bytes = axum::body::to_bytes(eval_all_resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let eval_all_json: Value = serde_json::from_slice(&eval_all_bytes).unwrap();
+    assert_eq!(eval_all_json["assessed_cohorts_count"].as_u64(), Some(3));
+    assert_eq!(eval_all_json["missing_cohorts"].as_array().map(|a| a.len()), Some(0));
+
+    pool.close().await;
+    let _ = fs::remove_file(&test_db);
+    let _ = fs::remove_file(format!("{}-wal", test_db));
+    let _ = fs::remove_file(format!("{}-shm", test_db));
+}
+
+
 
 
