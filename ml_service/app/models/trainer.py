@@ -1,6 +1,8 @@
+import json
 import numpy as np
 import pandas as pd
-from typing import Dict, Any, Tuple, Optional
+from datetime import datetime, timezone
+from typing import Dict, Any, Tuple, Optional, List
 import lightgbm as lgb
 import xgboost as xgb
 from sklearn.linear_model import LogisticRegression
@@ -54,6 +56,119 @@ class ModelTrainer:
         self.models: Dict[str, Any] = {}
         self.background_X: Dict[str, np.ndarray] = {}
         self.latest_metrics: Dict[str, Dict[str, Any]] = {}
+        self.active_champion: str = "LightGBM"
+        self.active_version_id: str = "LightGBM-Research-v2.0"
+        self.active_version_tag: str = "LightGBM-Research-v2.0"
+        self.champion_manifest_path = os.path.join(self.artifacts_dir, "champion_manifest.json")
+
+    def _has_matching_feature_names(self, model: Any) -> bool:
+        names = getattr(model, "feature_names_in_", None)
+        if names is not None and list(names) == FEATURE_NAMES:
+            return True
+        booster = getattr(model, "booster_", None)
+        if booster is not None:
+            try:
+                return list(booster.feature_name()) == FEATURE_NAMES
+            except Exception:
+                return False
+        return False
+
+    def _try_load_artifact(self, path: str, X_probe: np.ndarray) -> Optional[Any]:
+        if not path or not os.path.exists(path):
+            return None
+        try:
+            loaded = joblib.load(path)
+            if not hasattr(loaded, "predict_proba"):
+                return None
+            if not self._has_matching_feature_names(loaded):
+                return None
+            _ = loaded.predict_proba(to_feature_df(X_probe[:3]))
+            return loaded
+        except Exception:
+            return None
+
+    def initialize_models(self, force_default_retrain: bool = False):
+        X_bg, y_bg = self.generate_synthetic_training_data(500, 42)
+        X_train_bg, X_eval_bg, y_train_bg, y_eval_bg = self._split_train_eval(X_bg, y_bg, 42)
+
+        default_files = {
+            "LightGBM": ("lightgbm_latest.joblib", self.train_lightgbm),
+            "XGBoost": ("xgboost_latest.joblib", self.train_xgboost),
+            "Baseline_LogReg": ("baseline_logreg_latest.joblib", self.train_logistic_regression),
+        }
+
+        for algo, (fname, train_fn) in default_files.items():
+            full_path = os.path.join(self.artifacts_dir, fname)
+            loaded = None if force_default_retrain else self._try_load_artifact(full_path, X_eval_bg)
+            if loaded is not None:
+                self.models[algo] = loaded
+                self.background_X[algo] = X_train_bg
+                m = self._evaluate(loaded, X_eval_bg, y_eval_bg, len(X_train_bg))
+                m["artifact_path"] = full_path
+                self.latest_metrics[algo] = m
+            else:
+                train_fn(X_bg, y_bg, 42)
+
+        # Restore persisted champion selection & artifact if available
+        if os.path.exists(self.champion_manifest_path):
+            try:
+                with open(self.champion_manifest_path, "r", encoding="utf-8") as f:
+                    manifest = json.load(f)
+                champ_algo = str(manifest.get("algorithm", "LightGBM"))
+                champ_path = manifest.get("artifact_path")
+                if champ_algo in default_files:
+                    self.active_champion = champ_algo
+                    self.active_version_id = str(manifest.get("version_id") or f"{champ_algo}-Research-v2.0")
+                    self.active_version_tag = str(manifest.get("version_tag") or f"{champ_algo}-Research-v2.0")
+                    if champ_path:
+                        reloaded = self._try_load_artifact(str(champ_path), X_eval_bg)
+                        if reloaded is not None:
+                            self.models[champ_algo] = reloaded
+                            self.latest_metrics[champ_algo]["artifact_path"] = str(champ_path)
+            except Exception:
+                pass
+
+    def activate_champion(
+        self,
+        algorithm: str,
+        version_id: Optional[str] = None,
+        version_tag: Optional[str] = None,
+        artifact_path: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        algo_norm = algorithm.strip().lower()
+        if "xgb" in algo_norm:
+            canonical = "XGBoost"
+        elif "logreg" in algo_norm or "logistic" in algo_norm or "baseline" in algo_norm:
+            canonical = "Baseline_LogReg"
+        else:
+            canonical = "LightGBM"
+
+        if artifact_path and os.path.exists(artifact_path):
+            bg = self.background_X.get(canonical)
+            if bg is None:
+                bg, _ = self.generate_synthetic_training_data(50, 42)
+            loaded = self._try_load_artifact(artifact_path, bg)
+            if loaded is not None:
+                self.models[canonical] = loaded
+                if canonical in self.latest_metrics:
+                    self.latest_metrics[canonical]["artifact_path"] = artifact_path
+
+        self.active_champion = canonical
+        self.active_version_id = version_id or f"{canonical}-Research-v2.0"
+        self.active_version_tag = version_tag or f"{canonical}-Research-v2.0"
+        manifest = {
+            "algorithm": canonical,
+            "version_id": self.active_version_id,
+            "version_tag": self.active_version_tag,
+            "artifact_path": artifact_path or os.path.join(self.artifacts_dir, f"{canonical.lower()}_latest.joblib"),
+            "activated_at": datetime.now(timezone.utc).isoformat(),
+        }
+        try:
+            with open(self.champion_manifest_path, "w", encoding="utf-8") as f:
+                json.dump(manifest, f, indent=2)
+        except Exception:
+            pass
+        return manifest
 
     def generate_synthetic_training_data(
         self, n_samples: int = 500, random_state: int = 42
@@ -129,6 +244,26 @@ class ModelTrainer:
             return artifact_path
         return default_full
 
+    def _prepare_train_eval(
+        self,
+        X: np.ndarray,
+        y: np.ndarray,
+        random_state: int,
+        X_oot: Optional[np.ndarray] = None,
+        y_oot: Optional[np.ndarray] = None,
+        split_strategy: Optional[str] = None,
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, str]:
+        if X_oot is not None and y_oot is not None and len(X_oot) >= 4:
+            return (
+                np.asarray(X, dtype=float),
+                np.asarray(X_oot, dtype=float),
+                np.asarray(y, dtype=int),
+                np.asarray(y_oot, dtype=int),
+                split_strategy or "TEMPORAL_OUT_OF_TIME_M1_4_VS_M5_6",
+            )
+        X_tr, X_te, y_tr, y_te = self._split_train_eval(X, y, random_state)
+        return X_tr, X_te, y_tr, y_te, split_strategy or "STRATIFIED_HOLDOUT_75_25"
+
     def train_lightgbm(
         self,
         X: np.ndarray,
@@ -136,9 +271,14 @@ class ModelTrainer:
         random_state: int = 42,
         hyperparameters: Optional[Dict[str, Any]] = None,
         artifact_path: Optional[str] = None,
+        X_oot: Optional[np.ndarray] = None,
+        y_oot: Optional[np.ndarray] = None,
+        split_strategy: Optional[str] = None,
     ) -> Tuple[Any, Dict[str, Any]]:
         hp = hyperparameters or {}
-        X_train, X_test, y_train, y_test = self._split_train_eval(X, y, random_state)
+        X_train, X_test, y_train, y_test, used_split = self._prepare_train_eval(
+            X, y, random_state, X_oot, y_oot, split_strategy
+        )
         X_train_df = to_feature_df(X_train)
         X_test_df = to_feature_df(X_test)
 
@@ -151,7 +291,7 @@ class ModelTrainer:
             verbose=-1,
         )
         clf.fit(X_train_df, y_train)
-        metrics = self._evaluate(clf, X_test_df, y_test, len(X_train_df))
+        metrics = self._evaluate(clf, X_test_df, y_test, len(X_train_df), used_split)
         saved_path = self._save_artifact(clf, "lightgbm_latest.joblib", artifact_path)
         metrics["artifact_path"] = saved_path
 
@@ -167,9 +307,14 @@ class ModelTrainer:
         random_state: int = 42,
         hyperparameters: Optional[Dict[str, Any]] = None,
         artifact_path: Optional[str] = None,
+        X_oot: Optional[np.ndarray] = None,
+        y_oot: Optional[np.ndarray] = None,
+        split_strategy: Optional[str] = None,
     ) -> Tuple[Any, Dict[str, Any]]:
         hp = hyperparameters or {}
-        X_train, X_test, y_train, y_test = self._split_train_eval(X, y, random_state)
+        X_train, X_test, y_train, y_test, used_split = self._prepare_train_eval(
+            X, y, random_state, X_oot, y_oot, split_strategy
+        )
         X_train_df = to_feature_df(X_train)
         X_test_df = to_feature_df(X_test)
 
@@ -182,7 +327,7 @@ class ModelTrainer:
             eval_metric="logloss",
         )
         clf.fit(X_train_df, y_train)
-        metrics = self._evaluate(clf, X_test_df, y_test, len(X_train_df))
+        metrics = self._evaluate(clf, X_test_df, y_test, len(X_train_df), used_split)
         saved_path = self._save_artifact(clf, "xgboost_latest.joblib", artifact_path)
         metrics["artifact_path"] = saved_path
 
@@ -198,9 +343,14 @@ class ModelTrainer:
         random_state: int = 42,
         hyperparameters: Optional[Dict[str, Any]] = None,
         artifact_path: Optional[str] = None,
+        X_oot: Optional[np.ndarray] = None,
+        y_oot: Optional[np.ndarray] = None,
+        split_strategy: Optional[str] = None,
     ) -> Tuple[Any, Dict[str, Any]]:
         hp = hyperparameters or {}
-        X_train, X_test, y_train, y_test = self._split_train_eval(X, y, random_state)
+        X_train, X_test, y_train, y_test, used_split = self._prepare_train_eval(
+            X, y, random_state, X_oot, y_oot, split_strategy
+        )
         X_train_df = to_feature_df(X_train)
         X_test_df = to_feature_df(X_test)
 
@@ -218,7 +368,7 @@ class ModelTrainer:
             ]
         )
         clf.fit(X_train_df, y_train)
-        metrics = self._evaluate(clf, X_test_df, y_test, len(X_train_df))
+        metrics = self._evaluate(clf, X_test_df, y_test, len(X_train_df), used_split)
         saved_path = self._save_artifact(clf, "baseline_logreg_latest.joblib", artifact_path)
         metrics["artifact_path"] = saved_path
 
@@ -228,7 +378,12 @@ class ModelTrainer:
         return clf, metrics
 
     def _evaluate(
-        self, model: Any, X_eval: Any, y_eval: np.ndarray, train_samples: int
+        self,
+        model: Any,
+        X_eval: Any,
+        y_eval: np.ndarray,
+        train_samples: int,
+        split_strategy: str = "STRATIFIED_HOLDOUT_75_25",
     ) -> Dict[str, Any]:
         X_eval_df = to_feature_df(X_eval)
         probs = model.predict_proba(X_eval_df)[:, 1]
@@ -271,7 +426,7 @@ class ModelTrainer:
             "recall": round(float(rec), 4),
             "brier_score": round(float(brier), 4),
             "log_loss": round(float(loss), 4),
-            "split_strategy": "STRATIFIED_HOLDOUT_75_25",
+            "split_strategy": split_strategy,
             "train_samples": int(train_samples),
             "eval_samples": int(len(y_eval)),
             "train_eval_overlap": 0.0,
@@ -287,8 +442,4 @@ class ModelTrainer:
 
 
 trainer_instance = ModelTrainer()
-# Pre-train default research models (LightGBM, XGBoost, and Baseline_LogReg)
-_X, _y = trainer_instance.generate_synthetic_training_data(500, 42)
-trainer_instance.train_lightgbm(_X, _y, 42)
-trainer_instance.train_xgboost(_X, _y, 42)
-trainer_instance.train_logistic_regression(_X, _y, 42)
+trainer_instance.initialize_models()

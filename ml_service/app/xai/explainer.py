@@ -192,6 +192,12 @@ class XAIExplainer:
 
         uncertainty = round(float(prob * (1.0 - prob) * 0.35 + 0.03), 4)
 
+        model_ver = (
+            trainer_instance.active_version_tag
+            if model_type == trainer_instance.active_champion
+            else f"{model_type}-Research-v2.0"
+        )
+
         return {
             "probability_of_default": round(prob, 4),
             "risk_category": cat,
@@ -203,7 +209,7 @@ class XAIExplainer:
             "sum_shap_log_odds": round(sum_margin, 6),
             "shap_contributions": contributions,
             "global_importance": global_importance,
-            "model_version": f"{model_type}-Research-v2.0",
+            "model_version": model_ver,
         }
 
     def _fallback_explanation(self, feature_dict: Dict[str, float]) -> Dict[str, Any]:

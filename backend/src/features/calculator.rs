@@ -1,5 +1,5 @@
 use crate::domain::{BankTransaction, FeatureSnapshot, SyntheticCustomer, UtilityPayment};
-use chrono::Utc;
+use chrono::{DateTime, Duration, Utc};
 use serde_json::json;
 use uuid::Uuid;
 
@@ -26,6 +26,65 @@ impl FeatureCalculator {
         transactions: &[BankTransaction],
         utilities: &[UtilityPayment],
     ) -> FeatureSnapshot {
+        self.compute_for_window(customer, transactions, utilities, 6.0)
+    }
+
+    pub fn compute_for_rolling_window(
+        &self,
+        customer: &SyntheticCustomer,
+        transactions: &[BankTransaction],
+        utilities: &[UtilityPayment],
+        window_days: i64,
+    ) -> FeatureSnapshot {
+        let mut parsed_txs: Vec<(DateTime<Utc>, &BankTransaction)> = transactions
+            .iter()
+            .filter_map(|t| {
+                DateTime::parse_from_rfc3339(&t.transaction_date)
+                    .ok()
+                    .map(|dt| (dt.with_timezone(&Utc), t))
+            })
+            .collect();
+
+        let filtered_txs: Vec<BankTransaction> = if let Some(max_dt) =
+            parsed_txs.iter().map(|(dt, _)| *dt).max()
+        {
+            let cutoff = max_dt - Duration::days(window_days.max(30));
+            parsed_txs.retain(|(dt, _)| *dt >= cutoff && *dt <= max_dt);
+            parsed_txs.into_iter().map(|(_, t)| t.clone()).collect()
+        } else {
+            transactions.to_vec()
+        };
+
+        let mut parsed_utils: Vec<(DateTime<Utc>, &UtilityPayment)> = utilities
+            .iter()
+            .filter_map(|u| {
+                DateTime::parse_from_rfc3339(&u.due_date)
+                    .ok()
+                    .map(|dt| (dt.with_timezone(&Utc), u))
+            })
+            .collect();
+
+        let filtered_utils: Vec<UtilityPayment> = if let Some(max_u_dt) =
+            parsed_utils.iter().map(|(dt, _)| *dt).max()
+        {
+            let cutoff = max_u_dt - Duration::days(window_days.max(30));
+            parsed_utils.retain(|(dt, _)| *dt >= cutoff && *dt <= max_u_dt);
+            parsed_utils.into_iter().map(|(_, u)| u.clone()).collect()
+        } else {
+            utilities.to_vec()
+        };
+
+        let months = (window_days as f64 / 30.0).max(1.0);
+        self.compute_for_window(customer, &filtered_txs, &filtered_utils, months)
+    }
+
+    pub fn compute_for_window(
+        &self,
+        customer: &SyntheticCustomer,
+        transactions: &[BankTransaction],
+        utilities: &[UtilityPayment],
+        window_months: f64,
+    ) -> FeatureSnapshot {
         let now = Utc::now();
 
         // 1. Incomes and expenses
@@ -41,7 +100,7 @@ impl FeatureCalculator {
         let total_income: f64 = income_txs.iter().map(|t| t.amount).sum();
         let total_expense: f64 = expense_txs.iter().map(|t| t.amount).sum();
 
-        let months = 6.0_f64;
+        let months = window_months.max(1.0);
         let avg_monthly_income = if income_txs.is_empty() {
             customer.monthly_income
         } else {

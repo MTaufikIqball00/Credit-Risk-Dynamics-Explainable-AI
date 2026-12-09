@@ -48,6 +48,8 @@ data/qa_evidence/run_*.json
 e2e-results*.json
 frontend/e2e-results*.json
 artifacts/*-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]*.joblib
+artifacts/champion_manifest.json
+artifacts/conformal_calibration.json
 
 # OS files
 .DS_Store

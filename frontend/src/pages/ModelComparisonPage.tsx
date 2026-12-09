@@ -5,23 +5,42 @@ import { GitCompare, Award, CheckCircle2, TrendingUp, AlertCircle, BarChart3 } f
 export const ModelComparisonPage: React.FC = () => {
   const [data, setData] = useState<any>(null);
   const [loading, setLoading] = useState(true);
+  const [activatingId, setActivatingId] = useState<string | null>(null);
+  const [promoMsg, setPromoMsg] = useState<string>('');
+
+  const loadComparison = async () => {
+    try {
+      setLoading(true);
+      const res = await api.compareModels();
+      setData(res);
+    } catch (e) {
+      console.error(e);
+    } finally {
+      setLoading(false);
+    }
+  };
 
   useEffect(() => {
-    const loadComparison = async () => {
-      try {
-        setLoading(true);
-        const res = await api.compareModels();
-        setData(res);
-      } catch (e) {
-        console.error(e);
-      } finally {
-        setLoading(false);
-      }
-    };
     loadComparison();
   }, []);
 
+  const handleSetChampion = async (model: any) => {
+    const targetId = model.model_version_id || model.algorithm;
+    try {
+      setActivatingId(targetId);
+      setPromoMsg('');
+      const res = await api.activateModel(targetId);
+      setPromoMsg(`Promoted ${res?.active_champion?.version_tag || model.model_name} to active Champion.`);
+      await loadComparison();
+    } catch (e: any) {
+      alert(`Promotion Error: ${e.message}`);
+    } finally {
+      setActivatingId(null);
+    }
+  };
+
   const models = data?.comparison || [];
+  const championEntry = models.find((m: any) => m.status === 'CHAMPION') || models[0];
 
   return (
     <div className="space-y-6">
@@ -41,9 +60,18 @@ export const ModelComparisonPage: React.FC = () => {
         <div className="flex items-center gap-2 text-xs font-mono bg-slate-950 p-2.5 rounded-lg border border-slate-800 shrink-0">
           <Award className="w-4 h-4 text-amber-400" />
           <span className="text-slate-400">Champion:</span>
-          <span className="text-brand-300 font-semibold">LightGBM-v2.0</span>
+          <span className="text-brand-300 font-semibold" data-testid="active-champion-label">
+            {data?.active_champion?.version_tag || championEntry?.model_name || 'LightGBM-Research-v2.0'}
+          </span>
         </div>
       </div>
+
+      {promoMsg && (
+        <div className="p-3 rounded-lg bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 text-xs font-mono flex items-center gap-2">
+          <CheckCircle2 className="w-4 h-4 shrink-0" />
+          <span>{promoMsg}</span>
+        </div>
+      )}
 
       {/* Comparison Grid */}
       <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
@@ -106,6 +134,20 @@ export const ModelComparisonPage: React.FC = () => {
                   <span className="text-slate-500">SHAP Engine:</span>
                   <strong className="text-indigo-300 text-[10px]">{m.shap_compatibility}</strong>
                 </div>
+
+                {!isChampion && (
+                  <button
+                    type="button"
+                    data-testid={`promote-${m.algorithm}`}
+                    disabled={activatingId !== null}
+                    onClick={() => handleSetChampion(m)}
+                    className="w-full mt-2 py-2 px-3 rounded-lg bg-indigo-600/20 hover:bg-indigo-600/35 border border-indigo-500/40 text-indigo-300 text-[11px] font-semibold transition-all disabled:opacity-50"
+                  >
+                    {activatingId === (m.model_version_id || m.algorithm)
+                      ? 'Promoting Champion...'
+                      : 'Set as Champion'}
+                  </button>
+                )}
               </div>
             </div>
           );

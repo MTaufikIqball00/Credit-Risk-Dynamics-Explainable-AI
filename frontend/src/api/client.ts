@@ -305,7 +305,7 @@ const showcaseState = {
   qaFindings: MOCK_QA_FINDINGS.map((f) => ({ ...f })),
   qaSchedules: MOCK_QA_SCHEDULES.map((s) => ({ ...s })),
   qaTestCases: MOCK_QA_TEST_CASES.map((t) => ({ ...t })),
-  modelsComparison: MOCK_MODEL_COMPARISON.map((m) => ({ ...m })),
+  modelsComparison: MOCK_MODEL_COMPARISON.map((m) => ({ ...m })) as any[],
 };
 
 export function generateShowcaseQaReport(format: 'json' | 'csv' | 'markdown', runId?: string): {
@@ -411,6 +411,9 @@ export function handleMockFallback(endpoint: string, options?: RequestInit): any
       (e) => e.event_severity === 'HIGH' || e.event_severity === 'CRITICAL'
     ).length;
 
+    const champ =
+      showcaseState.modelsComparison.find((m) => m.status === 'CHAMPION') ||
+      showcaseState.modelsComparison[0];
     return {
       metrics: {
         total_synthetic_customers: Math.max(50, showcaseState.customers.length),
@@ -421,9 +424,9 @@ export function handleMockFallback(endpoint: string, options?: RequestInit): any
         active_monitoring_alerts: highAlerts,
       },
       model_status: {
-        active_model: 'LightGBM-Research-v2.0',
+        active_model: champ.model_name,
         benchmark_model: 'XGBoost-Research-v2.0',
-        nlp_pipeline: 'Word+Char TF-IDF + Indo-FinBERT Hybrid',
+        nlp_pipeline: 'Word+Char TF-IDF + LogisticRegression / LinearSVC',
       },
       recent_monitoring_events: showcaseState.monitoringEvents.slice(0, 5),
       recent_assessments: showcaseState.assessments.slice(0, 5),
@@ -634,6 +637,52 @@ export function handleMockFallback(endpoint: string, options?: RequestInit): any
   }
 
   // 6. Models
+  if (endpoint.match(/^\/models\/[^/]+\/activate/) && method === 'POST') {
+    const rawKey = decodeURIComponent(endpoint.split('/')[2] || '');
+    const target =
+      showcaseState.modelsComparison.find(
+        (m: any) =>
+          m.model_version_id === rawKey ||
+          m.algorithm.toLowerCase() === rawKey.toLowerCase() ||
+          m.model_name === rawKey
+      ) || showcaseState.modelsComparison[0];
+
+    showcaseState.modelsComparison = showcaseState.modelsComparison.map((m: any) => ({
+      ...m,
+      status:
+        m.algorithm === target.algorithm
+          ? 'CHAMPION'
+          : m.algorithm === 'Baseline_LogReg'
+          ? 'BENCHMARK_BASELINE'
+          : 'CHALLENGER',
+    }));
+
+    showcaseState.auditLogs = [
+      {
+        id: `aud-${Date.now()}`,
+        action_type: 'MODEL_PROMOTED',
+        entity_name: 'model_versions',
+        entity_id: target.model_version_id || target.algorithm,
+        actor: 'MODEL_GOVERNANCE',
+        details: JSON.stringify({
+          algorithm: target.algorithm,
+          version_tag: target.model_name,
+        }),
+        timestamp: new Date().toISOString(),
+      },
+      ...showcaseState.auditLogs,
+    ];
+
+    return {
+      status: 'ACTIVATED',
+      active_champion: {
+        model_version_id: target.model_version_id || target.algorithm,
+        algorithm: target.algorithm,
+        version_tag: target.model_name,
+      },
+    };
+  }
+
   if (endpoint.startsWith('/models/train') && method === 'POST') {
     const algo = body.algorithm || 'LightGBM';
     const seed = Number(body.random_seed) || 42;
@@ -654,6 +703,23 @@ export function handleMockFallback(endpoint: string, options?: RequestInit): any
     const versionId = `mv-${algo.toLowerCase()}-${Date.now().toString(36)}`;
     const versionTag = `${algo}-v${(seed % 9) + 2}.${depth}`;
 
+    showcaseState.modelsComparison = showcaseState.modelsComparison.map((m: any) =>
+      m.algorithm === algo
+        ? {
+            ...m,
+            model_name: versionTag,
+            model_version_id: versionId,
+            roc_auc,
+            pr_auc,
+            f1_score,
+            precision,
+            recall,
+            brier_score,
+            log_loss,
+          }
+        : m
+    );
+
     showcaseState.auditLogs = [
       {
         id: `aud-${Date.now()}`,
@@ -661,7 +727,13 @@ export function handleMockFallback(endpoint: string, options?: RequestInit): any
         entity_name: 'model_versions',
         entity_id: versionId,
         actor: 'MODEL_ORCHESTRATOR',
-        details: JSON.stringify({ algorithm: algo, version_tag: versionTag, roc_auc, random_seed: seed }),
+        details: JSON.stringify({
+          algorithm: algo,
+          version_tag: versionTag,
+          roc_auc,
+          random_seed: seed,
+          split_strategy: 'TEMPORAL_OUT_OF_TIME_M1_4_VS_M5_6',
+        }),
         timestamp: new Date().toISOString(),
       },
       ...showcaseState.auditLogs,
@@ -672,6 +744,7 @@ export function handleMockFallback(endpoint: string, options?: RequestInit): any
       model_version_id: versionId,
       version_tag: versionTag,
       algorithm: algo,
+      split_strategy: 'TEMPORAL_OUT_OF_TIME_M1_4_VS_M5_6',
       evaluation: {
         roc_auc,
         pr_auc,
@@ -680,13 +753,22 @@ export function handleMockFallback(endpoint: string, options?: RequestInit): any
         recall,
         brier_score,
         log_loss,
+        split_strategy: 'TEMPORAL_OUT_OF_TIME_M1_4_VS_M5_6',
       },
     };
   }
 
   if (endpoint.startsWith('/models/compare')) {
+    const champ =
+      showcaseState.modelsComparison.find((m: any) => m.status === 'CHAMPION') ||
+      showcaseState.modelsComparison[0];
     return {
       comparison: showcaseState.modelsComparison,
+      active_champion: {
+        model_version_id: champ.model_version_id || champ.algorithm,
+        algorithm: champ.algorithm,
+        version_tag: champ.model_name,
+      },
       evaluation_criteria: [
         'Discrimination: ROC-AUC & PR-AUC',
         'Classification: Precision, Recall & F1-score',
@@ -694,7 +776,7 @@ export function handleMockFallback(endpoint: string, options?: RequestInit): any
         'Explainability: TreeSHAP / LinearSHAP Exact Compatibility',
         'Computational Efficiency: Inference Latency',
       ],
-      disclaimer: 'Models evaluated on held-out synthetic validation splits (Portfolio Showcase).',
+      disclaimer: 'Models evaluated on Temporal Out-of-Time (Month 1-4 vs Month 5-6) synthetic validation splits (Portfolio Showcase).',
     };
   }
 
@@ -1397,6 +1479,8 @@ export const api = {
   trainModel: (params: { algorithm: string; dataset_id?: string; hyperparameters?: any; random_seed?: number }) =>
     fetchApi<any>('/models/train', { method: 'POST', body: JSON.stringify(params) }),
   compareModels: () => fetchApi<any>('/models/compare'),
+  activateModel: (versionId: string) =>
+    fetchApi<any>(`/models/${encodeURIComponent(versionId)}/activate`, { method: 'POST' }),
 
   // Credit Assessments & Review
   getAssessments: (customerId?: string) =>

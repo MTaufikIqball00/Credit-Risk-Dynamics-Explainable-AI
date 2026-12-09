@@ -85,3 +85,39 @@ def test_fairness_audit():
     assert "cohort_metrics" in report
     assert len(report["cohort_metrics"]) == 2
     assert report["cohort_metrics"][0]["disparate_impact_ratio"] > 0.0
+
+
+def test_oot_training_and_champion_reload(tmp_path):
+    from app.models.trainer import ModelTrainer
+
+    iso = ModelTrainer(artifacts_dir=str(tmp_path))
+    iso.initialize_models()
+    X, y = iso.generate_synthetic_training_data(120, 77)
+    X_train, X_oot = X[:90], X[90:]
+    y_train, y_oot = y[:90], y[90:]
+
+    art_path = str(tmp_path / "xgb_custom.joblib")
+    _, metrics = iso.train_xgboost(
+        X_train,
+        y_train,
+        random_state=77,
+        artifact_path=art_path,
+        X_oot=X_oot,
+        y_oot=y_oot,
+        split_strategy="TEMPORAL_OUT_OF_TIME_M1_4_VS_M5_6",
+    )
+    assert metrics["split_strategy"] == "TEMPORAL_OUT_OF_TIME_M1_4_VS_M5_6"
+    assert metrics["train_samples"] == 90
+    assert metrics["eval_samples"] == 30
+    assert metrics["train_eval_overlap"] == 0.0
+    assert os.path.exists(art_path)
+
+    manifest = iso.activate_champion("XGBoost", "mv-xgb-77", "XGBoost-OOT-v2", art_path)
+    assert manifest["algorithm"] == "XGBoost"
+
+    # Simulate fresh service startup reload from artifacts/champion_manifest.json
+    reloaded = ModelTrainer(artifacts_dir=str(tmp_path))
+    reloaded.initialize_models()
+    assert reloaded.active_champion == "XGBoost"
+    assert reloaded.active_version_id == "mv-xgb-77"
+    assert reloaded.active_version_tag == "XGBoost-OOT-v2"
