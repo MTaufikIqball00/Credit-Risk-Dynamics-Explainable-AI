@@ -57,6 +57,9 @@ async function runBrowserAudit() {
     if (IS_SHOWCASE_TEST && u.endsWith('/api/health')) {
       return;
     }
+    if (u.includes('/api/qa/events') && req.failure()?.errorText === 'net::ERR_ABORTED') {
+      return;
+    }
     failedRequests.push(`${req.method()} ${u} -> ${req.failure()?.errorText}`);
   });
 
@@ -191,13 +194,16 @@ async function runBrowserAudit() {
     // 4. UI-E2E-004: Transaction NLP Intelligence
     t0 = Date.now();
     await sidebar.getByRole('button', { name: /Transaction NLP/i }).first().click();
-    await page.waitForTimeout(450);
+    await page.locator('main').getByText(/LinearSVC/i).first().waitFor({ state: 'visible', timeout: 10000 });
     await page.locator('main').getByRole('button', { name: /Classify/i }).first().click();
-    await page.waitForTimeout(450);
+    await page.locator('main').getByText(/Predicted Category/i).first().waitFor({ state: 'visible', timeout: 10000 });
+    await page.locator('main').getByText(/11-Class Evaluation Matrix/i).first().waitFor({ state: 'visible', timeout: 10000 });
     const nlpText = await page.locator('main').innerText();
     qualityIssues.push(...checkPageQuality('NlpIntelligence', nlpText));
     const nlpClassified =
       nlpText.includes('Salary / Income') &&
+      nlpText.includes('LinearSVC') &&
+      !nlpText.includes('Indo-FinBERT') &&
       /11-Class Evaluation Matrix/i.test(nlpText) &&
       /Overall Accuracy/i.test(nlpText);
 
@@ -233,9 +239,10 @@ async function runBrowserAudit() {
     const creditText = await page.locator('main').innerText();
     qualityIssues.push(...checkPageQuality('CreditAssessment', creditText));
     const hasRiskDecision =
-      creditText.includes('APPROVE_SUPPORTED') ||
-      creditText.includes('REVIEW_RECOMMENDED') ||
-      creditText.includes('CAUTION_FLAGGED');
+      (creditText.includes('APPROVE_SUPPORTED') ||
+        creditText.includes('REVIEW_RECOMMENDED') ||
+        creditText.includes('CAUTION_FLAGGED')) &&
+      creditText.includes('90% Conformal CI:');
 
     executedCases.push({
       test_id: 'UI-E2E-005',
@@ -261,9 +268,18 @@ async function runBrowserAudit() {
     const xaiText = await page.locator('main').innerText();
     qualityIssues.push(...checkPageQuality('XaiWorkspace', xaiText));
     const hasWhatIf = await page.getByTestId('what-if-simulator').isVisible();
+    const recourseBtn = page.getByTestId('compute-recourse-btn');
+    if ((await recourseBtn.count()) > 0) {
+      await recourseBtn.click();
+      await page.waitForTimeout(450);
+    }
+    const hasRecoursePanel = await page.getByTestId('recourse-panel').isVisible();
     const noNegBaseBug = !xaiText.includes('-482') && !xaiText.includes('-300');
     const xaiRendered =
-      xaiText.includes('SHAP Waterfall Local Attribution Plot') && hasWhatIf && noNegBaseBug;
+      xaiText.includes('SHAP Waterfall Local Attribution Plot') &&
+      hasWhatIf &&
+      hasRecoursePanel &&
+      noNegBaseBug;
 
     executedCases.push({
       test_id: 'UI-E2E-006',
@@ -285,19 +301,32 @@ async function runBrowserAudit() {
     // 7. UI-E2E-007: Dynamic Risk Monitoring, Shock Simulation, Trajectory SVG & PSI Drift
     t0 = Date.now();
     await sidebar.getByRole('button', { name: /Dynamic Monitoring/i }).first().click();
-    await page.waitForTimeout(500);
+    await page.locator('main').getByText(/PSI:/i).first().waitFor({ state: 'visible', timeout: 10000 });
     const simBtn = page.locator('main').getByRole('button', { name: /Simulate Shock/i }).first();
-    if ((await simBtn.count()) > 0) {
-      await simBtn.click();
-      await page.waitForTimeout(650);
+    await simBtn.waitFor({ state: 'visible', timeout: 10000 });
+    await page.waitForFunction(() => {
+      const btns = Array.from(document.querySelectorAll('main button'));
+      const b = btns.find((el) => /Simulate Shock/i.test(el.textContent || ''));
+      return b && !b.hasAttribute('disabled');
+    }, { timeout: 10000 });
+    await simBtn.click();
+    await page.locator('main').getByText(/Reassessment Triggered:/i).first().waitFor({ state: 'visible', timeout: 10000 });
+    const stressBtn = page.getByTestId('run-portfolio-stress-btn');
+    if ((await stressBtn.count()) > 0) {
+      await stressBtn.click();
+      await page.getByTestId('portfolio-stress-result').waitFor({ state: 'visible', timeout: 10000 });
     }
     const monText = await page.locator('main').innerText();
     qualityIssues.push(...checkPageQuality('DynamicMonitoring', monText));
     const hasTrajChart = await page.getByTestId('pd-trajectory-chart').isVisible();
+    const hasPortfolioStress =
+      (await page.getByTestId('portfolio-stress-panel').isVisible()) &&
+      (await page.getByTestId('portfolio-stress-result').isVisible());
     const monRendered =
       monText.includes('PSI:') &&
       monText.includes('ALERT') &&
-      hasTrajChart;
+      hasTrajChart &&
+      hasPortfolioStress;
 
     executedCases.push({
       test_id: 'UI-E2E-007',
@@ -316,28 +345,69 @@ async function runBrowserAudit() {
       logs: 'Dynamic Risk Monitoring shock simulation, PD trajectory SVG, and PSI drift verified.',
     });
 
-    // 8. UI-E2E-008: Model Lab, Model Comparison (with SVG Charts), Fairness, History, Settings
+    // 8. UI-E2E-008: Model Lab Training, ROC/Calibration Charts, Fairness Brier, History, Settings
     t0 = Date.now();
     await sidebar.getByRole('button', { name: /Model Research Lab/i }).first().click();
-    await page.waitForTimeout(350);
+    await page.waitForTimeout(300);
     await page.locator('main').getByRole('button', { name: /Start Training Run/i }).first().click();
-    await page.waitForTimeout(600);
+    await page.locator('main').getByText(/TRAINED & SERIALIZED/i).first().waitFor({ state: 'visible', timeout: 12000 });
     const modelLabText = await page.locator('main').innerText();
     qualityIssues.push(...checkPageQuality('ModelLab', modelLabText));
     const modelLabOk = modelLabText.includes('TRAINED & SERIALIZED') && modelLabText.includes('ROC-AUC');
 
     await sidebar.getByRole('button', { name: /Model Comparison/i }).first().click();
     await page.waitForTimeout(450);
+    const roleSwitcher = page.getByTestId('role-switcher');
+    if ((await roleSwitcher.count()) > 0) {
+      await roleSwitcher.selectOption('Model Validator');
+      await page.waitForTimeout(200);
+    }
+    const promoteXgbBtn = page.getByTestId('promote-XGBoost');
+    if ((await promoteXgbBtn.count()) > 0) {
+      await promoteXgbBtn.click();
+      await page.waitForTimeout(500);
+    }
+    const championAfterPromo = await page.getByTestId('active-champion-label').innerText();
+    const championPromotedOk = championAfterPromo.includes('XGBoost');
+    const promoteLgbBtn = page.getByTestId('promote-LightGBM');
+    if ((await promoteLgbBtn.count()) > 0) {
+      await promoteLgbBtn.click();
+      await page.waitForTimeout(450);
+    }
+    if ((await roleSwitcher.count()) > 0) {
+      await roleSwitcher.selectOption('Senior Underwriter');
+      await page.waitForTimeout(150);
+    }
     const compText = await page.locator('main').innerText();
     qualityIssues.push(...checkPageQuality('ModelComparison', compText));
     const compChartsVisible = await page.getByTestId('model-comparison-charts').isVisible();
-    const modelCompOk = compText.includes('XGBoost') && compText.includes('CHAMPION') && compChartsVisible;
+    const compExportVisible =
+      (await page.getByTestId('export-models-latex-btn').isVisible()) &&
+      (await page.getByTestId('export-models-csv-btn').isVisible());
+    const modelCompOk =
+      compText.includes('XGBoost') &&
+      compText.includes('CHAMPION') &&
+      championPromotedOk &&
+      compChartsVisible &&
+      compExportVisible;
 
     await sidebar.getByRole('button', { name: /Fairness & Bias Audit/i }).first().click();
     await page.waitForTimeout(450);
+    const evalCohortsBtn = page.getByTestId('evaluate-all-cohorts-btn');
+    if ((await evalCohortsBtn.count()) > 0) {
+      await evalCohortsBtn.click();
+      await page.waitForTimeout(700);
+    }
     const fairText = await page.locator('main').innerText();
     qualityIssues.push(...checkPageQuality('FairnessValidation', fairText));
-    const fairnessOk = fairText.includes('Group_A') && /Brier Score/i.test(fairText) && /Parity Audit Summary/i.test(fairText);
+    const fairExportVisible =
+      (await page.getByTestId('export-fairness-latex-btn').isVisible()) &&
+      (await page.getByTestId('export-fairness-csv-btn').isVisible());
+    const fairnessOk =
+      fairText.includes('Group_A') &&
+      /Brier Score/i.test(fairText) &&
+      /Parity Audit Summary/i.test(fairText) &&
+      fairExportVisible;
 
     await sidebar.getByRole('button', { name: /Experiment History/i }).first().click();
     await page.waitForTimeout(450);
@@ -379,6 +449,18 @@ async function runBrowserAudit() {
     const qaText = qaVisible ? await qaDash.innerText() : '';
     qualityIssues.push(...checkPageQuality('QaAuditDashboard', qaText));
     const qaHasContent = qaText.includes('Autonomous QA & Empirical Audit Status') && !qaText.includes('NEVER_AUDITED');
+    const sseBadgeText = await page.getByTestId('qa-sse-badge').innerText();
+    const sseBadgeOk = IS_SHOWCASE_TEST
+      ? sseBadgeText.includes('SSE: SHOWCASE')
+      : sseBadgeText.includes('SSE: LIVE');
+    const routeSynced = page.url().endsWith('/qa-audit');
+    await page.goBack();
+    await page.waitForTimeout(300);
+    const backRouteOk = page.url().endsWith('/settings');
+    await page.goForward();
+    await page.waitForTimeout(300);
+    const forwardRouteOk = page.url().endsWith('/qa-audit');
+    const routingAndSseOk = sseBadgeOk && routeSynced && backRouteOk && forwardRouteOk;
 
     await page.locator('main').getByRole('button', { name: /Test Case Explorer/i }).first().click();
     await page.waitForTimeout(250);
@@ -398,6 +480,7 @@ async function runBrowserAudit() {
 
     const qaPass =
       qaHasContent &&
+      routingAndSseOk &&
       has12Modules &&
       mobileVisible &&
       consoleErrors.length === 0 &&

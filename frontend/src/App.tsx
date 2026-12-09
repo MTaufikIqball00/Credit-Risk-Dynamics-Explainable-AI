@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { Sidebar, NavItemKey } from './components/Sidebar';
 import { Header } from './components/Header';
 import { ErrorBoundary } from './components/ErrorBoundary';
@@ -17,10 +17,56 @@ import { ExperimentHistoryPage } from './pages/ExperimentHistoryPage';
 import { QaAuditDashboardPage } from './pages/QaAuditDashboardPage';
 import { SettingsPage } from './pages/SettingsPage';
 
+const NAV_PATHS: Record<NavItemKey, string> = {
+  overview: '/overview',
+  synthetic_lab: '/synthetic-lab',
+  customer_explorer: '/customer-explorer',
+  feature_engineering: '/feature-engineering',
+  nlp_intelligence: '/nlp',
+  credit_assessment: '/credit-assessment',
+  xai_workspace: '/xai',
+  dynamic_monitoring: '/monitoring',
+  model_lab: '/model-lab',
+  model_comparison: '/model-comparison',
+  fairness_validation: '/fairness',
+  experiments: '/experiments',
+  qa_audit: '/qa-audit',
+  settings: '/settings',
+};
+
+const PATH_TO_NAV: Record<string, NavItemKey> = Object.entries(NAV_PATHS).reduce(
+  (acc, [key, path]) => {
+    acc[path] = key as NavItemKey;
+    return acc;
+  },
+  { '/': 'overview' } as Record<string, NavItemKey>
+);
+
+function resolveNavFromLocation(): NavItemKey {
+  const clean = window.location.pathname.replace(/\/+$/, '') || '/';
+  return PATH_TO_NAV[clean] || 'overview';
+}
+
 export const App: React.FC = () => {
-  const [currentNav, setCurrentNav] = useState<NavItemKey>('overview');
+  const [currentNav, setCurrentNav] = useState<NavItemKey>(resolveNavFromLocation);
   const [assessmentCustId, setAssessmentCustId] = useState<string>('');
   const [xaiAssessmentId, setXaiAssessmentId] = useState<string>('');
+
+  const navigateTo = useCallback((next: NavItemKey) => {
+    setCurrentNav(next);
+    const targetPath = NAV_PATHS[next] || '/overview';
+    if (window.location.pathname !== targetPath) {
+      window.history.pushState({ nav: next }, '', targetPath);
+    }
+  }, []);
+
+  useEffect(() => {
+    const onPopState = () => {
+      setCurrentNav(resolveNavFromLocation());
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
 
   const titles: Record<NavItemKey, { title: string; subtitle: string }> = {
     overview: {
@@ -45,19 +91,19 @@ export const App: React.FC = () => {
     },
     credit_assessment: {
       title: 'Credit Risk Decision Support',
-      subtitle: 'Multi-feature PD scoring, risk categorization, and underwriter manual review simulation.',
+      subtitle: 'Multi-feature PD scoring, Split Conformal 90% CI, risk categorization, and underwriter review.',
     },
     xai_workspace: {
       title: 'Explainable AI (XAI) Workspace',
-      subtitle: 'TreeSHAP waterfall attribution and global feature importance diagnostics.',
+      subtitle: 'TreeSHAP waterfall attribution, Conformal intervals, and minimum actionable recourse.',
     },
     dynamic_monitoring: {
       title: 'Dynamic Risk Monitoring & Drift',
-      subtitle: 'Temporal event shock simulation, automated reassessments, and PSI drift surveillance.',
+      subtitle: 'Append-only temporal stress surveillance, IFRS-9 ECL sensitivity, and PSI drift monitoring.',
     },
     model_lab: {
       title: 'Model Research Laboratory',
-      subtitle: 'LightGBM and XGBoost training, hyperparameter tuning, and probabilistic calibration.',
+      subtitle: 'LightGBM, XGBoost, and LogReg training on Temporal OOT splits with Champion governance.',
     },
     model_comparison: {
       title: 'Model Benchmark Comparison',
@@ -73,7 +119,7 @@ export const App: React.FC = () => {
     },
     qa_audit: {
       title: 'Autonomous QA & Empirical Audit Center',
-      subtitle: 'Independent mathematical oracles, isolated database testing, root-cause forensics, and controlled remediation governance.',
+      subtitle: 'Independent mathematical oracles, isolated database testing, live SSE progress, and RBAC remediation.',
     },
     settings: {
       title: 'System Settings & Diagnostics',
@@ -83,60 +129,60 @@ export const App: React.FC = () => {
 
   const handleSelectCustomerForAssessment = (customerId: string) => {
     setAssessmentCustId(customerId);
-    setCurrentNav('credit_assessment');
+    navigateTo('credit_assessment');
   };
 
   const handleNavigateToXai = (assessmentId: string) => {
     setXaiAssessmentId(assessmentId);
-    setCurrentNav('xai_workspace');
+    navigateTo('xai_workspace');
   };
 
   return (
     <ErrorBoundary>
       <div className="flex h-screen w-screen overflow-hidden bg-slate-950 text-slate-100">
-      {/* Sidebar */}
-      <Sidebar currentNav={currentNav} onSelectNav={setCurrentNav} />
+        {/* Sidebar */}
+        <Sidebar currentNav={currentNav} onSelectNav={navigateTo} />
 
-      {/* Main Content Area */}
-      <div className="flex-1 flex flex-col min-w-0 overflow-hidden">
-        {/* Header */}
-        <Header
-          pageTitle={titles[currentNav].title}
-          pageSubtitle={titles[currentNav].subtitle}
-        />
+        {/* Main Content Area */}
+        <div className="flex-1 flex flex-col min-w-0 overflow-hidden">
+          {/* Header */}
+          <Header
+            pageTitle={titles[currentNav].title}
+            pageSubtitle={titles[currentNav].subtitle}
+          />
 
-        {/* Scrollable Page Body */}
-        <main className="flex-1 overflow-y-auto p-6 bg-slate-950">
-          {currentNav === 'overview' && (
-            <OverviewPage onNavigate={setCurrentNav} />
-          )}
-          {currentNav === 'synthetic_lab' && <SyntheticLabPage />}
-          {currentNav === 'customer_explorer' && (
-            <CustomerExplorerPage
-              onSelectCustomerForAssessment={handleSelectCustomerForAssessment}
-            />
-          )}
-          {currentNav === 'feature_engineering' && <FeatureEngineeringPage />}
-          {currentNav === 'nlp_intelligence' && <NlpIntelligencePage />}
-          {currentNav === 'credit_assessment' && (
-            <CreditAssessmentPage
-              initialCustomerId={assessmentCustId}
-              onNavigateToXai={handleNavigateToXai}
-            />
-          )}
-          {currentNav === 'xai_workspace' && (
-            <XaiWorkspacePage initialAssessmentId={xaiAssessmentId} />
-          )}
-          {currentNav === 'dynamic_monitoring' && <DynamicMonitoringPage />}
-          {currentNav === 'model_lab' && <ModelLabPage />}
-          {currentNav === 'model_comparison' && <ModelComparisonPage />}
-          {currentNav === 'fairness_validation' && <FairnessValidationPage />}
-          {currentNav === 'experiments' && <ExperimentHistoryPage />}
-          {currentNav === 'qa_audit' && <QaAuditDashboardPage />}
-          {currentNav === 'settings' && <SettingsPage />}
-        </main>
+          {/* Scrollable Page Body */}
+          <main className="flex-1 overflow-y-auto p-6 bg-slate-950">
+            {currentNav === 'overview' && (
+              <OverviewPage onNavigate={navigateTo} />
+            )}
+            {currentNav === 'synthetic_lab' && <SyntheticLabPage />}
+            {currentNav === 'customer_explorer' && (
+              <CustomerExplorerPage
+                onSelectCustomerForAssessment={handleSelectCustomerForAssessment}
+              />
+            )}
+            {currentNav === 'feature_engineering' && <FeatureEngineeringPage />}
+            {currentNav === 'nlp_intelligence' && <NlpIntelligencePage />}
+            {currentNav === 'credit_assessment' && (
+              <CreditAssessmentPage
+                initialCustomerId={assessmentCustId}
+                onNavigateToXai={handleNavigateToXai}
+              />
+            )}
+            {currentNav === 'xai_workspace' && (
+              <XaiWorkspacePage initialAssessmentId={xaiAssessmentId} />
+            )}
+            {currentNav === 'dynamic_monitoring' && <DynamicMonitoringPage />}
+            {currentNav === 'model_lab' && <ModelLabPage />}
+            {currentNav === 'model_comparison' && <ModelComparisonPage />}
+            {currentNav === 'fairness_validation' && <FairnessValidationPage />}
+            {currentNav === 'experiments' && <ExperimentHistoryPage />}
+            {currentNav === 'qa_audit' && <QaAuditDashboardPage />}
+            {currentNav === 'settings' && <SettingsPage />}
+          </main>
+        </div>
       </div>
-    </div>
     </ErrorBoundary>
   );
 };

@@ -439,7 +439,7 @@ export const DynamicMonitoringPage: React.FC = () => {
             <input
               type="number"
               step="5000000"
-              min="1000000"
+              min="5000000"
               value={baseEadIdr}
               onChange={(e) => setBaseEadIdr(parseFloat(e.target.value) || 50000000)}
               className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-white font-mono"

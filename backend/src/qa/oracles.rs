@@ -223,17 +223,29 @@ async fn call_router(
     uri: &str,
     body_json: Option<Value>,
 ) -> (StatusCode, Value) {
+    call_router_with_role(state, method, uri, body_json, None).await
+}
+
+async fn call_router_with_role(
+    state: Arc<AppState>,
+    method: &str,
+    uri: &str,
+    body_json: Option<Value>,
+    role: Option<&str>,
+) -> (StatusCode, Value) {
     let router = api::build_router(state);
     let body_bytes = match body_json {
         Some(v) => serde_json::to_vec(&v).unwrap_or_default(),
         None => Vec::new(),
     };
-    let req = Request::builder()
+    let mut builder = Request::builder()
         .method(method)
         .uri(uri)
-        .header("content-type", "application/json")
-        .body(Body::from(body_bytes))
-        .unwrap();
+        .header("content-type", "application/json");
+    if let Some(r) = role {
+        builder = builder.header("x-research-role", r);
+    }
+    let req = builder.body(Body::from(body_bytes)).unwrap();
 
     let Ok(resp) = router.oneshot(req).await;
     let status = resp.status();
@@ -321,6 +333,11 @@ pub async fn execute_qa_run(
         .bind(&job.run_id)
         .execute(&engine.qa_pool)
         .await;
+
+    engine.emit_event(
+        "RUN_STARTED",
+        json!({"run_id": job.run_id, "suite_mode": job.suite_mode, "trigger_source": job.trigger_source}),
+    );
 
     info!(
         "Executing QA Run {} (mode={}, trigger={})",
@@ -1825,6 +1842,98 @@ pub async fn execute_qa_run(
             None,
             "backend/src/api/mod.rs:21-24, ml_service/app/main.py:20-26",
         ));
+
+        // SEC-003: Controlled Research Governance RBAC (X-Research-Role) Enforcement
+        let t0 = Instant::now();
+        let st = Utc::now().to_rfc3339();
+        let (st_unauth_prom, _) = call_router_with_role(
+            iso_env.state.clone(),
+            "POST",
+            "/api/models/XGBoost/activate",
+            None,
+            Some("Senior Underwriter"),
+        )
+        .await;
+        let (st_unauth_rem, _) = call_router_with_role(
+            iso_env.state.clone(),
+            "POST",
+            "/api/qa/findings/nonexistent-id/remediation",
+            Some(json!({"action": "APPROVE", "rationale": "Attempted unauthorized QA approval"})),
+            Some("Model Validator"),
+        )
+        .await;
+        let sample_ass_id: Option<(String,)> =
+            sqlx::query_as("SELECT id FROM credit_assessments LIMIT 1")
+                .fetch_optional(&iso_env.state.pool)
+                .await
+                .unwrap_or(None);
+        let st_unauth_ov = if let Some((aid,)) = sample_ass_id {
+            let (code, _) = call_router_with_role(
+                iso_env.state.clone(),
+                "POST",
+                &format!("/api/assessments/{}/review", aid),
+                Some(json!({
+                    "reviewer_role": "Model Validator",
+                    "action": "OVERRIDE",
+                    "override_decision": "APPROVE_SUPPORTED",
+                    "justification": "Attempted unauthorized role override"
+                })),
+                Some("Model Validator"),
+            )
+            .await;
+            code
+        } else {
+            let (code, _) = call_router_with_role(
+                iso_env.state.clone(),
+                "POST",
+                "/api/assessments/nonexistent/review",
+                Some(json!({
+                    "reviewer_role": "Model Validator",
+                    "action": "OVERRIDE",
+                    "override_decision": "APPROVE_SUPPORTED",
+                    "justification": "Attempted unauthorized role override"
+                })),
+                Some("Model Validator"),
+            )
+            .await;
+            code
+        };
+        let rbac_pass = st_unauth_prom == StatusCode::FORBIDDEN
+            && st_unauth_rem == StatusCode::FORBIDDEN
+            && st_unauth_ov == StatusCode::FORBIDDEN;
+
+        cases.push(build_case(
+            &job.run_id,
+            "SEC-003",
+            "security_test",
+            "M12",
+            "Security & Data Governance",
+            "Controlled Research RBAC (X-Research-Role) Enforcement on Sensitive Actions",
+            "Verifies HTTP 403 Forbidden when an unauthorized role attempts Champion promotion (requires Model Validator), QA remediation approval (requires QA Auditor), or underwriting OVERRIDE (requires Senior Underwriter).",
+            "Send mismatched X-Research-Role headers to all 3 governance endpoints.",
+            json!({"mismatched_roles": ["Senior Underwriter -> activate", "Model Validator -> remediation", "Model Validator -> OVERRIDE"]}),
+            json!({"all_http_status": 403}),
+            json!({
+                "activate_status": st_unauth_prom.as_u16(),
+                "remediation_status": st_unauth_rem.as_u16(),
+                "override_status": st_unauth_ov.as_u16()
+            }),
+            "assert activate_status == 403 && remediation_status == 403 && override_status == 403",
+            if rbac_pass { "PASS" } else { "FAIL" },
+            st,
+            t0.elapsed().as_millis() as i64,
+            &commit_sha,
+            &env_json,
+            if rbac_pass {
+                "Verified strict 403 Forbidden enforcement across Champion activation, QA remediation, and Assessment OVERRIDE."
+            } else {
+                "RBAC authorization bypass detected on one or more governance endpoints."
+            },
+            None,
+            None,
+            None,
+            "backend/src/api/rbac.rs, backend/src/api/models.rs, backend/src/qa/api.rs, backend/src/api/assessments.rs",
+        ));
     }
 
     // ========================================================================
@@ -2215,5 +2324,18 @@ pub async fn execute_qa_run(
     info!(
         "QA Run {} finished in {}ms: total={}, pass={}, fail={}, not_impl={}, findings={}",
         job.run_id, total_dur, total_tests, passed, failed, not_impl, findings_created
+    );
+
+    engine.emit_event(
+        if final_status == "CANCELLED" { "RUN_CANCELLED" } else { "RUN_COMPLETED" },
+        json!({
+            "run_id": job.run_id,
+            "suite_mode": job.suite_mode,
+            "status": final_status,
+            "total_tests": total_tests,
+            "passed_tests": passed,
+            "failed_tests": failed,
+            "duration_ms": total_dur
+        }),
     );
 }

@@ -21,12 +21,12 @@ The **AI Dynamic Credit Risk Research & Monitoring Platform** is an empirical, r
 ```mermaid
 flowchart TD
     subgraph Frontend["Frontend Client (Port 3240)"]
-        UI["React 18 + Tailwind CSS SPA"]
-        Vite["Vite Dev/Prod Server"]
+        UI["React 18 + Tailwind CSS SPA (URL Routed)"]
+        Nginx["Vite / Nginx Reverse Proxy (/api -> :8240)"]
     end
 
     subgraph Backend["Rust Axum Backend (Port 8240)"]
-        Router["Axum REST API Router"]
+        Router["Axum REST API + SSE (/api/qa/events) + RBAC"]
         Orchestrator["Research Workflow Orchestrator"]
         GenEngine["Synthetic Data Lab (ChaCha8 PRNG)"]
         FeatCalc["Feature Engineering Engine (12 Signals)"]
@@ -35,11 +35,11 @@ flowchart TD
 
     subgraph MLService["Python ML Microservice (Port 8241)"]
         FastAPI["FastAPI App Engine"]
-        NLP["Indo-FinBERT + TF-IDF Hybrid Classifier"]
-        TreeModels["LightGBM & XGBoost Classifiers"]
-        SHAP["TreeSHAP Explainer (Exact Additive Attributions)"]
-        Drift["PSI & Population Stability Calculator"]
-        Fairness["Demographic Parity & Disparity Auditor"]
+        NLP["Dual TF-IDF NLP (LogReg vs Calibrated LinearSVC)"]
+        TreeModels["LightGBM, XGBoost & Baseline_LogReg (Temporal OOT)"]
+        SHAP["TreeSHAP + Split Conformal 90% CI + Recourse"]
+        Drift["PSI Drift & IFRS-9 Portfolio Macro ECL"]
+        Fairness["Demographic Parity, FPR/FNR & Cohort Brier"]
     end
 
     subgraph Storage["Database Layer"]
@@ -130,7 +130,18 @@ The generator provides 8 deterministic scenarios:
 
 ---
 
-## 7. Launch Instructions
+## 7. Launch & Deployment Instructions
+
+### Docker Compose Full-Stack (Recommended)
+```bash
+docker compose up --build -d
+```
+- **Frontend UI + Nginx `/api/` Proxy:** `http://localhost:3240`
+- **Rust Backend API:** `http://localhost:8240/api/health`
+- **Python ML Microservice:** `http://localhost:8241/health`
+
+### Vercel Portfolio Showcase (Frontend Only, Zero Backend)
+Deploy `frontend/` directly on Vercel (`Root Directory: frontend`, `Build Command: npm run build`, `Output Directory: dist`). The SPA automatically detects static hosting on `/api/health` and seamlessly runs Stateful Showcase Mode (`Portfolio Showcase (Simulated)`).
 
 ### Quick Start (Windows)
 ```cmd
@@ -152,33 +163,37 @@ To stop all services:
 
 ---
 
-## 8. Verification & Test Evidence
+## 8. Verification & Test Evidence (v2.0.0)
 
-All automated test suites have been executed and verified:
+All automated test suites, mathematical QA oracles, and dual-mode browser E2E suites have been executed cleanly after final code edits:
 
 ### Rust Backend
 ```bash
-cd backend
-cargo test
-# Result: 3 passed (determinism, data integrity, leakage protection); 0 failed
+cargo test --manifest-path backend/Cargo.toml
+# Result: 8 passed; 0 failed (Determinism, Integrity, Feature Boundaries, OOT/Champion/Append-Only Monitoring, IFRS-9 ECL/Conformal CI/Fairness, RBAC/SSE, QA Sandbox, Docker Nginx)
 
-cargo clippy --all-targets --all-features -- -D warnings
-# Result: Finished clean with 0 warnings
-
-cargo fmt --check
-# Result: Formatted according to official style guidelines
+cargo clippy --manifest-path backend/Cargo.toml --all-targets -- -D warnings
+# Result: Finished clean with 0 errors and 0 warnings
 ```
 
-### Python ML Service
+### Python ML Service & Mathematical Oracles
 ```bash
-cd ml_service
-python -m pytest tests/test_ml_service.py -v
-# Result: 5 passed in 13.30s (NLP classification, LightGBM training, TreeSHAP, PSI drift, Fairness audit)
+python -m pytest ml_service/tests/ -v
+# Result: 8 passed, 0 warnings (NLP, Training, TreeSHAP, PSI Drift, Fairness, OOT+Champion Reload, Conformal CI+Recourse, Dual NLP Benchmark)
+
+python -m pytest ml_service/tests/qa_oracles.py -v
+# Result: 1 passed (12/12 Mathematical & Statistical Oracles, 0 warnings)
 ```
 
-### Frontend Production Build
+### Frontend Production Build & Playwright E2E
 ```bash
-cd frontend
-npm run build
-# Result: 1514 modules transformed; 0 errors; built dist/ in 23.19s
+cd frontend && npm run build
+# Result: 1520 modules transformed; 0 TypeScript/Vite errors
+
+node frontend/e2e/run_playwright_audit.mjs
+# Full-Stack Mode Result: 9/9 PASS (Console Errors: 0, Page Errors: 0, Failed Requests: 0, Quality Issues: 0)
+# Autonomous QA Run 8079ef9c-2b68-4033-8320-ef2b4475bbcd: 48/48 PASS (100.0%, HEALTHY, 0 Regressions)
+
+node frontend/e2e/run_playwright_audit.mjs --showcase
+# Vercel Showcase Mode Result: 9/9 PASS (Console Errors: 0, Page Errors: 0, Failed Requests: 0, Quality Issues: 0)
 ```

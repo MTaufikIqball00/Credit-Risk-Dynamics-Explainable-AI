@@ -1,9 +1,10 @@
+use crate::api::rbac::require_role;
 use crate::api::system::AppState;
 use crate::domain::{
     CreditAssessment, FeatureSnapshot, ReviewRecord, ShapExplanation, SyntheticCustomer,
 };
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::Json;
 use chrono::Utc;
@@ -303,6 +304,7 @@ pub async fn get_assessment_detail(
 pub async fn review_assessment(
     Path(assessment_id): Path<String>,
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Json(payload): Json<ReviewRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
     let justification = payload.justification.trim();
@@ -311,6 +313,14 @@ pub async fn review_assessment(
             StatusCode::BAD_REQUEST,
             "Mandatory justification rationale cannot be empty or whitespace".to_string(),
         ));
+    }
+
+    if payload.action.trim().eq_ignore_ascii_case("OVERRIDE") {
+        require_role(
+            &headers,
+            &["Senior Underwriter"],
+            "override model credit recommendation",
+        )?;
     }
 
     let mut assessment: CreditAssessment =

@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { api } from '../api/client';
-import { GitCompare, Award, CheckCircle2, TrendingUp, AlertCircle, BarChart3 } from 'lucide-react';
+import { GitCompare, Award, CheckCircle2, TrendingUp, AlertCircle, BarChart3, Download, FileText } from 'lucide-react';
+import { exportModelComparisonCsv, exportModelComparisonLatex } from '../utils/researchExport';
 
 export const ModelComparisonPage: React.FC = () => {
   const [data, setData] = useState<any>(null);
@@ -57,12 +58,34 @@ export const ModelComparisonPage: React.FC = () => {
           </p>
         </div>
 
-        <div className="flex items-center gap-2 text-xs font-mono bg-slate-950 p-2.5 rounded-lg border border-slate-800 shrink-0">
-          <Award className="w-4 h-4 text-amber-400" />
-          <span className="text-slate-400">Champion:</span>
-          <span className="text-brand-300 font-semibold" data-testid="active-champion-label">
-            {data?.active_champion?.version_tag || championEntry?.model_name || 'LightGBM-Research-v2.0'}
-          </span>
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <div className="flex items-center gap-2 text-xs font-mono bg-slate-950 p-2.5 rounded-lg border border-slate-800">
+            <Award className="w-4 h-4 text-amber-400" />
+            <span className="text-slate-400">Champion:</span>
+            <span className="text-brand-300 font-semibold" data-testid="active-champion-label">
+              {data?.active_champion?.version_tag || championEntry?.model_name || 'LightGBM-Research-v2.0'}
+            </span>
+          </div>
+          <button
+            type="button"
+            data-testid="export-models-latex-btn"
+            onClick={() => exportModelComparisonLatex(models)}
+            disabled={models.length === 0}
+            className="px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-mono flex items-center gap-1.5 disabled:opacity-40"
+          >
+            <FileText className="w-3.5 h-3.5 text-indigo-400" />
+            Export LaTeX
+          </button>
+          <button
+            type="button"
+            data-testid="export-models-csv-btn"
+            onClick={() => exportModelComparisonCsv(models)}
+            disabled={models.length === 0}
+            className="px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-mono flex items-center gap-1.5 disabled:opacity-40"
+          >
+            <Download className="w-3.5 h-3.5 text-emerald-400" />
+            Export CSV
+          </button>
         </div>
       </div>
 
