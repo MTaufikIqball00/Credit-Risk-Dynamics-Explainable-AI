@@ -229,4 +229,156 @@ fn test_docker_nginx_proxy_configuration() {
     );
 }
 
+#[tokio::test]
+async fn test_oot_training_champion_promotion_and_append_only_monitoring() {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use credit_risk_backend::api;
+    use credit_risk_backend::api::system::AppState;
+    use credit_risk_backend::config::AppConfig;
+    use credit_risk_backend::db;
+    use credit_risk_backend::ml_client::MlClient;
+    use serde_json::{json, Value};
+    use std::fs;
+    use std::sync::Arc;
+    use tower::ServiceExt;
+
+    let _ = fs::create_dir_all("data/qa_temp");
+    let test_db = format!("data/qa_temp/test_pr2_{}.db", uuid::Uuid::new_v4());
+    let db_url = format!("sqlite://{}?mode=rwc", test_db);
+    let pool = db::init_pool(&db_url).await.expect("init test pool");
+
+    let mut cfg = AppConfig::load();
+    cfg.database_url = db_url.clone();
+    let state = Arc::new(AppState {
+        pool: pool.clone(),
+        config: cfg,
+        ml_client: MlClient::new("http://127.0.0.1:19999".to_string()),
+        qa_engine: None,
+    });
+
+    // 1. Generate 28 synthetic customers via API
+    let gen_req = Request::builder()
+        .method("POST")
+        .uri("/api/generator/generate")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({"profile_type": "small", "customer_count": 28, "random_seed": 77, "name": "OOT-Suite-DS"})
+                .to_string(),
+        ))
+        .unwrap();
+    let Ok(gen_resp) = api::build_router(state.clone()).oneshot(gen_req).await;
+    assert_eq!(gen_resp.status(), StatusCode::OK);
+    let gen_bytes = axum::body::to_bytes(gen_resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let gen_json: Value = serde_json::from_slice(&gen_bytes).unwrap();
+    let dataset_id = gen_json["dataset"]["id"].as_str().unwrap().to_string();
+
+    // 2. Train XGBoost & verify TEMPORAL_OUT_OF_TIME_M1_4_VS_M5_6
+    let train_req = Request::builder()
+        .method("POST")
+        .uri("/api/models/train")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({"algorithm": "XGBoost", "dataset_id": dataset_id, "random_seed": 42}).to_string(),
+        ))
+        .unwrap();
+    let Ok(train_resp) = api::build_router(state.clone()).oneshot(train_req).await;
+    assert_eq!(train_resp.status(), StatusCode::OK);
+    let train_bytes = axum::body::to_bytes(train_resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let train_json: Value = serde_json::from_slice(&train_bytes).unwrap();
+    let xgb_ver_id = train_json["model_version_id"].as_str().unwrap().to_string();
+    assert_eq!(
+        train_json["split_strategy"].as_str().unwrap(),
+        "TEMPORAL_OUT_OF_TIME_M1_4_VS_M5_6"
+    );
+
+    // 3. Promote XGBoost as active Champion
+    let act_req = Request::builder()
+        .method("POST")
+        .uri(format!("/api/models/{}/activate", xgb_ver_id))
+        .body(Body::empty())
+        .unwrap();
+    let Ok(act_resp) = api::build_router(state.clone()).oneshot(act_req).await;
+    assert_eq!(act_resp.status(), StatusCode::OK);
+    let champ = api::models::get_active_champion(&pool).await;
+    assert_eq!(champ.algorithm, "XGBoost");
+    assert_eq!(champ.version_id, xgb_ver_id);
+
+    // 4. Assess a Stable Income customer and verify active Champion is recorded
+    let cust_id: (String,) = sqlx::query_as(
+        "SELECT id FROM synthetic_customers WHERE dataset_id = ? AND simulation_profile = 'Stable Income' LIMIT 1",
+    )
+    .bind(&dataset_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
+    let eval_req = Request::builder()
+        .method("POST")
+        .uri(format!("/api/assessments/evaluate/{}", cust_id.0))
+        .body(Body::empty())
+        .unwrap();
+    let Ok(eval_resp) = api::build_router(state.clone()).oneshot(eval_req).await;
+    assert_eq!(eval_resp.status(), StatusCode::OK);
+
+    // 5. Snapshot pre-shock bank_transactions and verify append-only monitoring
+    let pre_txs: Vec<(String, f64, f64)> = sqlx::query_as(
+        "SELECT id, amount, running_balance FROM bank_transactions WHERE customer_id = ? ORDER BY id ASC",
+    )
+    .bind(&cust_id.0)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert!(!pre_txs.is_empty());
+
+    let sim_req = Request::builder()
+        .method("POST")
+        .uri("/api/monitoring/simulate")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({"customer_id": cust_id.0, "event_type": "INCOME_DROP", "magnitude_pct": 50.0})
+                .to_string(),
+        ))
+        .unwrap();
+    let Ok(sim_resp) = api::build_router(state.clone()).oneshot(sim_req).await;
+    assert_eq!(sim_resp.status(), StatusCode::OK);
+    let sim_bytes = axum::body::to_bytes(sim_resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let sim_json: Value = serde_json::from_slice(&sim_bytes).unwrap();
+    let pd_delta = sim_json["reassessment"]["pd_delta"].as_f64().unwrap_or(0.0);
+    assert!(pd_delta > 0.0, "INCOME_DROP should raise PD cleanly via append-only rolling window, got {}", pd_delta);
+
+    for (tx_id, orig_amt, orig_bal) in &pre_txs {
+        let current: (f64, f64) = sqlx::query_as(
+            "SELECT amount, running_balance FROM bank_transactions WHERE id = ?",
+        )
+        .bind(tx_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!((current.0 - orig_amt).abs() < 1e-6, "Pre-shock tx amount was mutated!");
+        assert!((current.1 - orig_bal).abs() < 1e-6, "Pre-shock tx balance was mutated!");
+    }
+    let post_cnt: (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM bank_transactions WHERE customer_id = ?")
+            .bind(&cust_id.0)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(post_cnt.0 > pre_txs.len() as i64, "Forward period transactions must be appended");
+
+    // Cleanup artifact if created in offline fallback
+    let _ = fs::remove_file(format!("artifacts/xgboost_{}.joblib", xgb_ver_id));
+    pool.close().await;
+    let _ = fs::remove_file(&test_db);
+    let _ = fs::remove_file(format!("{}-wal", test_db));
+    let _ = fs::remove_file(format!("{}-shm", test_db));
+}
+
+
 

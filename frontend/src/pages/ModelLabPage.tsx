@@ -11,11 +11,14 @@ export const ModelLabPage: React.FC = () => {
 
   const [training, setTraining] = useState(false);
   const [result, setResult] = useState<any>(null);
+  const [promoting, setPromoting] = useState(false);
+  const [promotedTag, setPromotedTag] = useState<string>('');
 
   const handleTrain = async (e: React.FormEvent) => {
     e.preventDefault();
     try {
       setTraining(true);
+      setPromotedTag('');
       const res = await api.trainModel({
         algorithm,
         random_seed: randomSeed,
@@ -30,6 +33,19 @@ export const ModelLabPage: React.FC = () => {
       alert(`Training Error: ${err.message}`);
     } finally {
       setTraining(false);
+    }
+  };
+
+  const handlePromoteChampion = async () => {
+    if (!result?.model_version_id) return;
+    try {
+      setPromoting(true);
+      await api.activateModel(result.model_version_id);
+      setPromotedTag(result.version_tag);
+    } catch (err: any) {
+      alert(`Promotion Error: ${err.message}`);
+    } finally {
+      setPromoting(false);
     }
   };
 
@@ -141,16 +157,33 @@ export const ModelLabPage: React.FC = () => {
       {/* Training Results Presentation */}
       {result && (
         <div className="bg-slate-900 border border-brand-500/30 rounded-xl p-5 space-y-5">
-          <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 pb-3">
             <div>
               <span className="text-xs font-bold text-brand-300">
                 Trained: {result.version_tag} ({result.algorithm})
               </span>
-              <p className="text-[11px] text-slate-400">Model Version ID: {result.model_version_id}</p>
+              <p className="text-[11px] text-slate-400">
+                Model Version ID: {result.model_version_id} | Split: {result.evaluation?.split_strategy || result.split_strategy || 'TEMPORAL_OUT_OF_TIME'}
+              </p>
             </div>
-            <span className="text-[10px] px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-300 font-mono font-bold">
-              TRAINED & SERIALIZED
-            </span>
+            <div className="flex items-center gap-2">
+              <span className="text-[10px] px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-300 font-mono font-bold">
+                TRAINED & SERIALIZED
+              </span>
+              <button
+                type="button"
+                onClick={handlePromoteChampion}
+                disabled={promoting || promotedTag === result.version_tag}
+                className="px-3 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-300 text-[11px] font-semibold flex items-center gap-1.5 disabled:opacity-50"
+              >
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                {promotedTag === result.version_tag
+                  ? 'Active Champion'
+                  : promoting
+                  ? 'Promoting...'
+                  : 'Set as Champion'}
+              </button>
+            </div>
           </div>
 
           {/* Core Metrics Grid */}

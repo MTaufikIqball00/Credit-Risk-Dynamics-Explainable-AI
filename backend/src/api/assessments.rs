@@ -123,37 +123,44 @@ pub async fn evaluate_customer(
         json!(snapshot.data_completeness_score),
     );
 
-    // 4. Call ML service
+    // 4. Call ML service with active Champion model
+    let champion = crate::api::models::get_active_champion(&state.pool).await;
     let ml_result = state
         .ml_client
-        .predict_risk(&customer_id, feature_map, Some("LightGBM".to_string()))
+        .predict_risk(&customer_id, feature_map, Some(champion.algorithm.clone()))
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
 
     let assessment_id = Uuid::new_v4().to_string();
     let now = Utc::now().to_rfc3339();
 
-    // Ensure model version exists in model_versions
+    // Ensure model registry & version entries exist for active Champion
     sqlx::query(
         r#"
         INSERT OR IGNORE INTO model_registry (id, name, algorithm, target_variable, description, created_at)
-        VALUES ('model-lightgbm', 'LightGBM Credit Risk Model', 'LightGBM', 'is_defaulted', 'Research champion tree ensemble', ?)
+        VALUES (?, ?, ?, 'is_defaulted', 'Active Champion research credit risk model', ?)
         "#
     )
+    .bind(&champion.model_id)
+    .bind(format!("{} Credit Risk Model", champion.algorithm))
+    .bind(&champion.algorithm)
     .bind(&now)
     .execute(&state.pool)
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
+    let active_version_id = champion.version_id.clone();
     sqlx::query(
         r#"
         INSERT OR IGNORE INTO model_versions (id, model_id, version_tag, training_dataset_id, feature_schema, hyperparameters, random_seed, generator_version, artifact_path, is_active, created_at)
-        VALUES (?, 'model-lightgbm', ?, ?, '[]', '{}', 42, 'v1.2.0-research', 'artifacts/model.joblib', 1, ?)
+        VALUES (?, ?, ?, ?, '[]', '{}', 42, 'v1.2.0-research', ?, 1, ?)
         "#
     )
-    .bind(&ml_result.model_version)
-    .bind(&ml_result.model_version)
+    .bind(&active_version_id)
+    .bind(&champion.model_id)
+    .bind(&champion.version_tag)
     .bind(&customer.dataset_id)
+    .bind(&champion.artifact_path)
     .bind(&now)
     .execute(&state.pool)
     .await
@@ -169,7 +176,7 @@ pub async fn evaluate_customer(
     .bind(&assessment_id)
     .bind(&customer_id)
     .bind(&snapshot.id)
-    .bind(&ml_result.model_version)
+    .bind(&active_version_id)
     .bind(ml_result.probability_of_default)
     .bind(&ml_result.risk_category)
     .bind(&ml_result.recommendation)
@@ -195,7 +202,7 @@ pub async fn evaluate_customer(
     )
     .bind(&shap_id)
     .bind(&assessment_id)
-    .bind(&ml_result.model_version)
+    .bind(&active_version_id)
     .bind(&customer_id)
     .bind(ml_result.base_value)
     .bind(&shap_json)

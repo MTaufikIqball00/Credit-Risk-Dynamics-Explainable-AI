@@ -65,6 +65,16 @@ pub struct MlTrainRequest {
     pub random_state: i64,
     pub hyperparameters: Value,
     pub artifact_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub x_train: Option<Vec<Vec<f64>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub y_train: Option<Vec<i64>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub x_oot: Option<Vec<Vec<f64>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub y_oot: Option<Vec<i64>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub split_strategy: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -76,6 +86,12 @@ pub struct MlTrainMetrics {
     pub recall: f64,
     pub brier_score: f64,
     pub log_loss: f64,
+    #[serde(default)]
+    pub split_strategy: Option<String>,
+    #[serde(default)]
+    pub train_samples: Option<i64>,
+    #[serde(default)]
+    pub eval_samples: Option<i64>,
     #[serde(default)]
     pub calibration_curve: Value,
     #[serde(default)]
@@ -168,17 +184,18 @@ impl MlClient {
                     "ML Service Predict call failed ({}), activating calibrated research model",
                     e
                 );
-                Ok(self.fallback_risk_prediction(customer_id, &features))
+                Ok(self.fallback_risk_prediction(customer_id, &features, model_type.as_deref()))
             }
             Ok(resp) => {
                 let status = resp.status();
                 let txt = resp.text().await.unwrap_or_default();
                 warn!("ML Service predict returned {}: {}", status, txt);
-                Ok(self.fallback_risk_prediction(customer_id, &features))
+                Ok(self.fallback_risk_prediction(customer_id, &features, model_type.as_deref()))
             }
         }
     }
 
+    #[allow(dead_code)]
     pub async fn train_model(
         &self,
         algorithm: &str,
@@ -187,6 +204,35 @@ impl MlClient {
         hyperparameters: Value,
         artifact_path: &str,
     ) -> MlTrainResponse {
+        self.train_model_with_oot(
+            algorithm,
+            n_samples,
+            random_state,
+            hyperparameters,
+            artifact_path,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn train_model_with_oot(
+        &self,
+        algorithm: &str,
+        n_samples: i64,
+        random_state: i64,
+        hyperparameters: Value,
+        artifact_path: &str,
+        x_train: Option<Vec<Vec<f64>>>,
+        y_train: Option<Vec<i64>>,
+        x_oot: Option<Vec<Vec<f64>>>,
+        y_oot: Option<Vec<i64>>,
+        split_strategy: Option<String>,
+    ) -> MlTrainResponse {
         let url = format!("{}/api/models/train", self.base_url);
         let req = MlTrainRequest {
             algorithm: algorithm.to_string(),
@@ -194,6 +240,11 @@ impl MlClient {
             random_state,
             hyperparameters: hyperparameters.clone(),
             artifact_path: artifact_path.to_string(),
+            x_train,
+            y_train,
+            x_oot,
+            y_oot,
+            split_strategy: split_strategy.clone(),
         };
 
         match self.http.post(&url).json(&req).send().await {
@@ -216,7 +267,33 @@ impl MlClient {
             }
         }
 
-        self.fallback_train_model(algorithm, random_state, &hyperparameters, artifact_path)
+        self.fallback_train_model(
+            algorithm,
+            random_state,
+            &hyperparameters,
+            artifact_path,
+            split_strategy,
+        )
+    }
+
+    pub async fn activate_model(
+        &self,
+        algorithm: &str,
+        version_id: &str,
+        version_tag: &str,
+        artifact_path: &str,
+    ) -> Option<Value> {
+        let url = format!("{}/api/models/activate", self.base_url);
+        let payload = json!({
+            "algorithm": algorithm,
+            "version_id": version_id,
+            "version_tag": version_tag,
+            "artifact_path": artifact_path
+        });
+        match self.http.post(&url).json(&payload).send().await {
+            Ok(resp) if resp.status().is_success() => resp.json::<Value>().await.ok(),
+            _ => None,
+        }
     }
 
     pub async fn compare_models(&self) -> Option<Value> {
@@ -258,6 +335,7 @@ impl MlClient {
         random_state: i64,
         hyperparameters: &Value,
         artifact_path: &str,
+        split_strategy: Option<String>,
     ) -> MlTrainResponse {
         // Seed- and hyperparameter-sensitive calibrated fallback metrics
         let lr = hyperparameters
@@ -304,6 +382,9 @@ impl MlClient {
                 recall,
                 brier_score,
                 log_loss,
+                split_strategy,
+                train_samples: None,
+                eval_samples: None,
                 calibration_curve: json!([
                     { "pred_prob": 0.08, "actual_rate": 0.07 },
                     { "pred_prob": 0.28, "actual_rate": 0.29 },
@@ -419,6 +500,7 @@ impl MlClient {
         &self,
         _customer_id: &str,
         features: &serde_json::Map<String, Value>,
+        model_type: Option<&str>,
     ) -> InferenceResponse {
         let dti = features
             .get("payment_burden_ratio")
@@ -506,6 +588,14 @@ impl MlClient {
             ("cash_flow_volatility".to_string(), 0.08),
         ];
 
+        let resolved_version = match model_type.unwrap_or("LightGBM") {
+            m if m.to_lowercase().contains("xgb") => "XGBoost-Research-v2.0",
+            m if m.to_lowercase().contains("logreg") || m.to_lowercase().contains("baseline") => {
+                "Baseline-LogReg-v1.0"
+            }
+            _ => "LightGBM-Research-v2.0",
+        };
+
         InferenceResponse {
             probability_of_default: (pd * 10000.0).round() / 10000.0,
             risk_category: category.to_string(),
@@ -514,7 +604,7 @@ impl MlClient {
             base_value,
             shap_contributions,
             global_importance,
-            model_version: "LightGBM-Research-v2.0".to_string(),
+            model_version: resolved_version.to_string(),
         }
     }
 }

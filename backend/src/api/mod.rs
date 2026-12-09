@@ -67,6 +67,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/models", get(models::list_models))
         .route("/api/models/train", post(models::train_model))
         .route("/api/models/compare", get(models::compare_models))
+        .route(
+            "/api/models/:version_id/activate",
+            post(models::activate_model_version),
+        )
         // Credit Decision Support Assessments
         .route("/api/assessments", get(assessments::list_assessments))
         .route(

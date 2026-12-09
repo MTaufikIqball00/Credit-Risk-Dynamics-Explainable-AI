@@ -94,6 +94,8 @@ pub async fn get_overview(
             .await
             .unwrap_or_default();
 
+    let champion = crate::api::models::get_active_champion(&state.pool).await;
+
     Ok(Json(json!({
         "metrics": {
             "total_synthetic_customers": customer_count.0,
@@ -104,9 +106,9 @@ pub async fn get_overview(
             "active_monitoring_alerts": alert_count.0
         },
         "model_status": {
-            "active_model": "LightGBM-Research-v2.0",
-            "benchmark_model": "XGBoost-Research-v1.8",
-            "nlp_pipeline": "Transformer + TF-IDF Hybrid"
+            "active_model": champion.version_tag,
+            "benchmark_model": "XGBoost-Research-v2.0",
+            "nlp_pipeline": "Word+Char TF-IDF + LogisticRegression / LinearSVC"
         },
         "recent_monitoring_events": recent_events,
         "recent_assessments": recent_assessments,

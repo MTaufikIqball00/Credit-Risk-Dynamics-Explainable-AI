@@ -1,14 +1,14 @@
 use crate::api::system::AppState;
 use crate::domain::{
     BankTransaction, CreditAssessment, FeatureSnapshot, MonitoringEvent, ReassessmentHistoryItem,
-    SyntheticCustomer, UtilityPayment,
+    SyntheticAccount, SyntheticCustomer, UtilityPayment,
 };
 use crate::features::FeatureCalculator;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::Json;
-use chrono::Utc;
+use chrono::{DateTime, Duration, Utc};
 use serde::Deserialize;
 use serde_json::json;
 use std::collections::HashMap;
@@ -60,8 +60,8 @@ pub async fn simulate_temporal_event(
     let now = Utc::now();
     let mag = payload.magnitude_pct.unwrap_or(35.0).clamp(5.0, 90.0) / 100.0;
 
-    // 1. Get customer
-    let mut customer: SyntheticCustomer =
+    // 1. Get customer (read-only; historical baseline record stays immutable)
+    let customer: SyntheticCustomer =
         sqlx::query_as("SELECT * FROM synthetic_customers WHERE id = ?")
             .bind(&payload.customer_id)
             .fetch_optional(&state.pool)
@@ -85,88 +85,225 @@ pub async fn simulate_temporal_event(
         )
     })?;
 
-    // 3. Mutate underlying transaction/utility streams so FeatureCalculator reflects real behavioral change
+    // Resolve account & latest historical timestamp/balance for append-only Month 7+ stream
+    let existing_account: Option<SyntheticAccount> =
+        sqlx::query_as("SELECT * FROM synthetic_accounts WHERE customer_id = ? LIMIT 1")
+            .bind(&customer.id)
+            .fetch_optional(&state.pool)
+            .await
+            .unwrap_or(None);
+
+    let account_id = if let Some(acc) = existing_account {
+        acc.id
+    } else {
+        let new_acc_id = Uuid::new_v4().to_string();
+        let _ = sqlx::query(
+            r#"
+            INSERT INTO synthetic_accounts (id, customer_id, account_number, account_type, current_balance, currency, status, is_synthetic, created_at)
+            VALUES (?, ?, ?, 'Checking/Savings', ?, 'IDR', 'ACTIVE', 1, ?)
+            "#,
+        )
+        .bind(&new_acc_id)
+        .bind(&customer.id)
+        .bind(format!("SYNTH-MON-{}", &new_acc_id[..8]))
+        .bind(customer.monthly_income)
+        .bind(now.to_rfc3339())
+        .execute(&state.pool)
+        .await;
+        new_acc_id
+    };
+
+    let existing_txs: Vec<BankTransaction> = sqlx::query_as(
+        "SELECT * FROM bank_transactions WHERE customer_id = ? ORDER BY transaction_date ASC",
+    )
+    .bind(&customer.id)
+    .fetch_all(&state.pool)
+    .await
+    .unwrap_or_default();
+
+    let last_tx_dt = existing_txs
+        .iter()
+        .filter_map(|t| DateTime::parse_from_rfc3339(&t.transaction_date).ok())
+        .map(|dt| dt.with_timezone(&Utc))
+        .max()
+        .unwrap_or(now);
+    let mut running_balance = existing_txs
+        .last()
+        .map(|t| t.running_balance)
+        .unwrap_or(customer.monthly_income * 1.2);
+
+    // 3. Append ONLY new forward-dated synthetic periods (never mutating pre-shock rows)
     let event_id = Uuid::new_v4().to_string();
     let (severity, description) = match payload.event_type.as_str() {
         "INCOME_DROP" => {
             let scale = (1.0 - mag).clamp(0.10, 0.95);
-            customer.monthly_income *= scale;
-            sqlx::query("UPDATE synthetic_customers SET monthly_income = ? WHERE id = ?")
-                .bind(customer.monthly_income)
+            let shocked_income = (customer.monthly_income * scale).max(100_000.0);
+            let base_exp = customer.stated_monthly_expenses.max(250_000.0);
+
+            // Append Month 7-10 forward compressed payroll & full living expense periods
+            for month_offset in 1..=4_i64 {
+                let m_dt = last_tx_dt + Duration::days(month_offset * 30);
+                running_balance = (running_balance + shocked_income).max(25_000.0);
+                sqlx::query(
+                    r#"
+                    INSERT INTO bank_transactions (id, account_id, customer_id, transaction_date, amount, direction, raw_description, cleaned_description, running_balance, is_synthetic, created_at)
+                    VALUES (?, ?, ?, ?, ?, 'CREDIT', 'GAJI BULANAN PAYROLL SHOCK FORWARD PERIOD', 'gaji bulanan payroll shock forward period', ?, 1, ?)
+                    "#,
+                )
+                .bind(Uuid::new_v4().to_string())
+                .bind(&account_id)
                 .bind(&customer.id)
+                .bind((m_dt + Duration::days(1)).to_rfc3339())
+                .bind(shocked_income)
+                .bind(running_balance)
+                .bind(now.to_rfc3339())
                 .execute(&state.pool)
                 .await
                 .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
-            // Reflect income compression directly on customer's CREDIT bank transactions & balance buffer
-            sqlx::query(
-                "UPDATE bank_transactions SET amount = MAX(10000.0, amount * ?) WHERE customer_id = ? AND direction = 'CREDIT'",
-            )
-            .bind(scale)
-            .bind(&customer.id)
-            .execute(&state.pool)
-            .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                running_balance = (running_balance - base_exp).max(25_000.0);
+                sqlx::query(
+                    r#"
+                    INSERT INTO bank_transactions (id, account_id, customer_id, transaction_date, amount, direction, raw_description, cleaned_description, running_balance, is_synthetic, created_at)
+                    VALUES (?, ?, ?, ?, ?, 'DEBIT', 'BELANJA KEBUTUHAN BULANAN FORWARD', 'belanja kebutuhan bulanan forward', ?, 1, ?)
+                    "#,
+                )
+                .bind(Uuid::new_v4().to_string())
+                .bind(&account_id)
+                .bind(&customer.id)
+                .bind((m_dt + Duration::days(8)).to_rfc3339())
+                .bind(base_exp)
+                .bind(running_balance)
+                .bind(now.to_rfc3339())
+                .execute(&state.pool)
+                .await
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
-            sqlx::query(
-                "UPDATE bank_transactions SET running_balance = MAX(50000.0, running_balance * ?) WHERE customer_id = ?",
-            )
-            .bind((1.0 - mag * 0.65).clamp(0.15, 0.95))
-            .bind(&customer.id)
-            .execute(&state.pool)
-            .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                if customer.credit_obligation_amount > 0.0 {
+                    running_balance =
+                        (running_balance - customer.credit_obligation_amount).max(25_000.0);
+                    sqlx::query(
+                        r#"
+                        INSERT INTO bank_transactions (id, account_id, customer_id, transaction_date, amount, direction, raw_description, cleaned_description, running_balance, is_synthetic, created_at)
+                        VALUES (?, ?, ?, ?, ?, 'DEBIT', 'ANGSURAN PEMBIAYAAN BANK CICILAN', 'angsuran pembiayaan bank cicilan', ?, 1, ?)
+                        "#,
+                    )
+                    .bind(Uuid::new_v4().to_string())
+                    .bind(&account_id)
+                    .bind(&customer.id)
+                    .bind((m_dt + Duration::days(12)).to_rfc3339())
+                    .bind(customer.credit_obligation_amount)
+                    .bind(running_balance)
+                    .bind(now.to_rfc3339())
+                    .execute(&state.pool)
+                    .await
+                    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                }
+            }
 
             (
                 "HIGH",
                 format!(
-                    "Simulated payroll income compression of {:.1}%",
+                    "Append-only forward income compression of {:.1}% (Months 7-10 appended)",
                     mag * 100.0
                 ),
             )
         }
         "EXPENSE_SURGE" => {
             let mult = 1.0 + mag;
-            customer.stated_monthly_expenses *= mult;
-            sqlx::query("UPDATE synthetic_customers SET stated_monthly_expenses = ? WHERE id = ?")
-                .bind(customer.stated_monthly_expenses)
+            let surged_expense = (customer.stated_monthly_expenses * mult).max(250_000.0);
+
+            // Append Month 7-10 forward normal income & surged living expense periods
+            for month_offset in 1..=4_i64 {
+                let m_dt = last_tx_dt + Duration::days(month_offset * 30);
+                running_balance += customer.monthly_income;
+                sqlx::query(
+                    r#"
+                    INSERT INTO bank_transactions (id, account_id, customer_id, transaction_date, amount, direction, raw_description, cleaned_description, running_balance, is_synthetic, created_at)
+                    VALUES (?, ?, ?, ?, ?, 'CREDIT', 'GAJI BULANAN PT MANDIRI SEJAHTERA', 'gaji bulanan pt mandiri sejahtera', ?, 1, ?)
+                    "#,
+                )
+                .bind(Uuid::new_v4().to_string())
+                .bind(&account_id)
                 .bind(&customer.id)
+                .bind((m_dt + Duration::days(1)).to_rfc3339())
+                .bind(customer.monthly_income)
+                .bind(running_balance)
+                .bind(now.to_rfc3339())
                 .execute(&state.pool)
                 .await
                 .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
-            // Reflect living expense shock directly on customer's DEBIT bank transactions & buffer
-            sqlx::query(
-                "UPDATE bank_transactions SET amount = amount * ? WHERE customer_id = ? AND direction = 'DEBIT'",
-            )
-            .bind(mult)
-            .bind(&customer.id)
-            .execute(&state.pool)
-            .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                running_balance = (running_balance - surged_expense).max(25_000.0);
+                sqlx::query(
+                    r#"
+                    INSERT INTO bank_transactions (id, account_id, customer_id, transaction_date, amount, direction, raw_description, cleaned_description, running_balance, is_synthetic, created_at)
+                    VALUES (?, ?, ?, ?, ?, 'DEBIT', 'SURGE BIAYA HIDUP & KEBUTUHAN BULANAN', 'surge biaya hidup & kebutuhan bulanan', ?, 1, ?)
+                    "#,
+                )
+                .bind(Uuid::new_v4().to_string())
+                .bind(&account_id)
+                .bind(&customer.id)
+                .bind((m_dt + Duration::days(10)).to_rfc3339())
+                .bind(surged_expense)
+                .bind(running_balance)
+                .bind(now.to_rfc3339())
+                .execute(&state.pool)
+                .await
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
-            sqlx::query(
-                "UPDATE bank_transactions SET running_balance = MAX(50000.0, running_balance * ?) WHERE customer_id = ?",
-            )
-            .bind((1.0 - mag * 0.45).clamp(0.20, 0.95))
-            .bind(&customer.id)
-            .execute(&state.pool)
-            .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                if customer.credit_obligation_amount > 0.0 {
+                    running_balance =
+                        (running_balance - customer.credit_obligation_amount).max(25_000.0);
+                    sqlx::query(
+                        r#"
+                        INSERT INTO bank_transactions (id, account_id, customer_id, transaction_date, amount, direction, raw_description, cleaned_description, running_balance, is_synthetic, created_at)
+                        VALUES (?, ?, ?, ?, ?, 'DEBIT', 'ANGSURAN PEMBIAYAAN BANK CICILAN', 'angsuran pembiayaan bank cicilan', ?, 1, ?)
+                        "#,
+                    )
+                    .bind(Uuid::new_v4().to_string())
+                    .bind(&account_id)
+                    .bind(&customer.id)
+                    .bind((m_dt + Duration::days(12)).to_rfc3339())
+                    .bind(customer.credit_obligation_amount)
+                    .bind(running_balance)
+                    .bind(now.to_rfc3339())
+                    .execute(&state.pool)
+                    .await
+                    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                }
+            }
 
             (
                 "MEDIUM",
-                format!("Simulated living expense shock of +{:.1}%", mag * 100.0),
+                format!(
+                    "Append-only forward living expense shock of +{:.1}% (Months 7-10 appended)",
+                    mag * 100.0
+                ),
             )
         }
         "MISSED_UTILITY" => {
-            // Insert proportional multi-utility missed billing cycles so tree models detect delinquency regime shift
+            let latest_due_str: Option<(String,)> = sqlx::query_as(
+                "SELECT due_date FROM utility_payments WHERE customer_id = ? ORDER BY due_date DESC LIMIT 1",
+            )
+            .bind(&customer.id)
+            .fetch_optional(&state.pool)
+            .await
+            .unwrap_or(None);
+
+            let base_due_dt = latest_due_str
+                .and_then(|(s,)| DateTime::parse_from_rfc3339(&s).ok())
+                .map(|dt| dt.with_timezone(&Utc))
+                .unwrap_or(now);
+
+            // Insert proportional forward missed billing cycles within rolling window
             let missed_cycles = ((mag * 8.0).round() as usize).max(3);
             let utility_types = ["Electricity (PLN)", "Water (PDAM)", "Internet/Telco"];
             for k in 0..missed_cycles {
                 let util_id = Uuid::new_v4().to_string();
                 let u_type = utility_types[k % utility_types.len()];
                 let dpd = 65 + (k as i64 * 10);
+                let due_dt = base_due_dt + Duration::days(((k as i64) + 1) * 30);
                 sqlx::query(
                     r#"
                     INSERT INTO utility_payments (id, customer_id, utility_type, billing_period, due_date, payment_date, bill_amount, paid_amount, payment_status, days_past_due, is_synthetic, created_at)
@@ -176,8 +313,8 @@ pub async fn simulate_temporal_event(
                 .bind(util_id)
                 .bind(&customer.id)
                 .bind(u_type)
-                .bind(format!("2026-11-S{}", k + 1))
-                .bind(now.to_rfc3339())
+                .bind(format!("{}-F{}", due_dt.format("%Y-%m"), k + 1))
+                .bind(due_dt.to_rfc3339())
                 .bind(dpd)
                 .bind(now.to_rfc3339())
                 .execute(&state.pool)
@@ -187,7 +324,7 @@ pub async fn simulate_temporal_event(
             (
                 "HIGH",
                 format!(
-                    "Simulated recurring utility delinquency ({} missed cycles, 65+ DPD)",
+                    "Append-only utility delinquency ({} forward missed cycles, 65+ DPD)",
                     missed_cycles
                 ),
             )
@@ -210,13 +347,13 @@ pub async fn simulate_temporal_event(
     .bind(&payload.event_type)
     .bind(severity)
     .bind(&description)
-    .bind(json!({ "magnitude": mag, "timestamp": now.to_rfc3339() }).to_string())
+    .bind(json!({ "magnitude": mag, "timestamp": now.to_rfc3339(), "append_only": true }).to_string())
     .bind(now.to_rfc3339())
     .execute(&state.pool)
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
-    // 4. Recompute Feature Snapshot
+    // 4. Recompute Feature Snapshot over the Rolling 6-Month Window (180 days)
     let transactions: Vec<BankTransaction> =
         sqlx::query_as("SELECT * FROM bank_transactions WHERE customer_id = ?")
             .bind(&customer.id)
@@ -232,7 +369,7 @@ pub async fn simulate_temporal_event(
             .unwrap_or_default();
 
     let calc = FeatureCalculator::new();
-    let new_features = calc.compute_for_customer(&customer, &transactions, &utilities);
+    let new_features = calc.compute_for_rolling_window(&customer, &transactions, &utilities, 180);
 
     sqlx::query(
         r#"
@@ -311,33 +448,40 @@ pub async fn simulate_temporal_event(
         json!(new_features.data_completeness_score),
     );
 
+    let champion = crate::api::models::get_active_champion(&state.pool).await;
     let ml_resp = state
         .ml_client
-        .predict_risk(&customer.id, feature_map, Some("LightGBM".to_string()))
+        .predict_risk(&customer.id, feature_map, Some(champion.algorithm.clone()))
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
 
-    // Ensure model version exists in model_versions
+    // Ensure model registry & version entries exist for active Champion
     sqlx::query(
         r#"
         INSERT OR IGNORE INTO model_registry (id, name, algorithm, target_variable, description, created_at)
-        VALUES ('model-lightgbm', 'LightGBM Credit Risk Model', 'LightGBM', 'is_defaulted', 'Research champion tree ensemble', ?)
+        VALUES (?, ?, ?, 'is_defaulted', 'Active Champion research credit risk model', ?)
         "#,
     )
+    .bind(&champion.model_id)
+    .bind(format!("{} Credit Risk Model", champion.algorithm))
+    .bind(&champion.algorithm)
     .bind(now.to_rfc3339())
     .execute(&state.pool)
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
+    let active_version_id = champion.version_id.clone();
     sqlx::query(
         r#"
         INSERT OR IGNORE INTO model_versions (id, model_id, version_tag, training_dataset_id, feature_schema, hyperparameters, random_seed, generator_version, artifact_path, is_active, created_at)
-        VALUES (?, 'model-lightgbm', ?, ?, '[]', '{}', 42, 'v1.2.0-research', 'artifacts/model.joblib', 1, ?)
+        VALUES (?, ?, ?, ?, '[]', '{}', 42, 'v1.2.0-research', ?, 1, ?)
         "#,
     )
-    .bind(&ml_resp.model_version)
-    .bind(&ml_resp.model_version)
+    .bind(&active_version_id)
+    .bind(&champion.model_id)
+    .bind(&champion.version_tag)
     .bind(&customer.dataset_id)
+    .bind(&champion.artifact_path)
     .bind(now.to_rfc3339())
     .execute(&state.pool)
     .await
@@ -353,7 +497,7 @@ pub async fn simulate_temporal_event(
     .bind(&new_assessment_id)
     .bind(&customer.id)
     .bind(&new_features.id)
-    .bind(&ml_resp.model_version)
+    .bind(&active_version_id)
     .bind(ml_resp.probability_of_default)
     .bind(&ml_resp.risk_category)
     .bind(&ml_resp.recommendation)
@@ -408,7 +552,7 @@ pub async fn simulate_temporal_event(
     )
     .bind(&shap_id)
     .bind(&new_assessment_id)
-    .bind(&ml_resp.model_version)
+    .bind(&active_version_id)
     .bind(&customer.id)
     .bind(ml_resp.base_value)
     .bind(&shap_json)
