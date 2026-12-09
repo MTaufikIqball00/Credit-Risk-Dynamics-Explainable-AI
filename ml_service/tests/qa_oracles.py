@@ -23,7 +23,7 @@ from sklearn.metrics import (
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 from app.nlp.classifier import classifier_instance, CATEGORIES, TRAINING_CORPUS
-from app.models.trainer import trainer_instance, FEATURE_NAMES, ModelTrainer
+from app.models.trainer import trainer_instance, FEATURE_NAMES, ModelTrainer, to_feature_df
 from app.xai.explainer import explainer_instance
 from app.monitoring.drift import calculate_psi, drift_detector_instance
 from app.fairness.audit import fairness_auditor_instance
@@ -356,7 +356,7 @@ def run_all_python_oracles() -> List[Dict[str, Any]]:
         lgb_model, lgb_metrics = iso_trainer.train_lightgbm(X, y, 42)
         xgb_model, xgb_metrics = iso_trainer.train_xgboost(X, y, 42)
 
-        lgb_probs = lgb_model.predict_proba(X_test_ref)[:, 1]
+        lgb_probs = lgb_model.predict_proba(to_feature_df(X_test_ref))[:, 1]
         lgb_preds = (lgb_probs >= 0.35).astype(int)
         oracle_roc = round(float(roc_auc_score(y_test_ref, lgb_probs)), 4)
         oracle_pr = round(float(average_precision_score(y_test_ref, lgb_probs)), 4)
@@ -408,7 +408,7 @@ def run_all_python_oracles() -> List[Dict[str, Any]]:
         clf_full, reported_m = iso_trainer.train_lightgbm(X, y, 42)
         eval_samples = int(reported_m.get("eval_samples", len(X)))
         train_eval_overlap = float(reported_m.get("train_eval_overlap", 1.0))
-        in_sample_probs = clf_full.predict_proba(X)[:, 1]
+        in_sample_probs = clf_full.predict_proba(to_feature_df(X))[:, 1]
         in_sample_roc = round(float(roc_auc_score(y, in_sample_probs)), 4)
         uses_holdout = (eval_samples < len(X)) and (train_eval_overlap == 0.0) and (reported_m["roc_auc"] == oracle_roc)
     dur = int((time.perf_counter() - t0) * 1000)

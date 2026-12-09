@@ -1938,15 +1938,35 @@ pub async fn execute_qa_run(
     if needs_py_oracles && !cancel_flag.load(Ordering::SeqCst) {
         let ml_dir = if Path::new("../ml_service/tests/qa_oracles.py").exists() {
             "../ml_service"
-        } else {
+        } else if Path::new("ml_service/tests/qa_oracles.py").exists() {
             "ml_service"
+        } else {
+            "/app/ml_service"
         };
 
-        let output_res = tokio::process::Command::new("python")
-            .args(["tests/qa_oracles.py", "--json"])
-            .current_dir(ml_dir)
-            .output()
-            .await;
+        let python_candidates: Vec<String> = match std::env::var("QA_PYTHON_BIN") {
+            Ok(bin) if !bin.trim().is_empty() => {
+                vec![bin, "python".to_string(), "python3".to_string()]
+            }
+            _ => vec!["python".to_string(), "python3".to_string()],
+        };
+
+        let mut output_res = Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "No Python interpreter candidate found",
+        ));
+        for py_bin in &python_candidates {
+            let attempt = tokio::process::Command::new(py_bin)
+                .args(["tests/qa_oracles.py", "--json"])
+                .current_dir(ml_dir)
+                .output()
+                .await;
+            if attempt.is_ok() {
+                output_res = attempt;
+                break;
+            }
+            output_res = attempt;
+        }
 
         match output_res {
             Ok(out) => {

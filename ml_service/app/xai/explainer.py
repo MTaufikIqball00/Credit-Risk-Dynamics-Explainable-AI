@@ -1,9 +1,10 @@
 import math
+import warnings
 import shap
 import xgboost as xgb
 import numpy as np
 from typing import Dict, Any, List, Tuple
-from ..models.trainer import trainer_instance, FEATURE_NAMES
+from ..models.trainer import trainer_instance, FEATURE_NAMES, to_feature_df
 
 
 def _sigmoid(x: float) -> float:
@@ -51,18 +52,24 @@ class XAIExplainer:
                 print(f"Failed to initialize LinearSHAP for Baseline_LogReg: {e}")
 
     def _raw_margin_shap_matrix(
-        self, model_type: str, model: Any, X: np.ndarray
+        self, model_type: str, model: Any, X: Any
     ) -> Tuple[np.ndarray, float]:
         """Returns (shap_margin_matrix [N, M], base_margin_float) for any supported model."""
+        X_df = to_feature_df(X)
+        if model_type == "LightGBM" and hasattr(model, "booster_"):
+            contribs = model.booster_.predict(X_df, pred_contrib=True)
+            contribs_arr = np.asarray(contribs, dtype=float)
+            return contribs_arr[:, :-1], float(contribs_arr[0, -1])
+
         if model_type == "XGBoost" and hasattr(model, "get_booster"):
-            dmat = xgb.DMatrix(X)
+            dmat = xgb.DMatrix(X_df)
             contribs = model.get_booster().predict(dmat, pred_contribs=True)
             return np.asarray(contribs[:, :-1], dtype=float), float(contribs[0, -1])
 
         if model_type == "Baseline_LogReg" and hasattr(model, "named_steps"):
             scaler = model.named_steps["scaler"]
             clf = model.named_steps["clf"]
-            X_scaled = scaler.transform(X)
+            X_scaled = scaler.transform(X_df)
             coef = clf.coef_[0]
             intercept = float(clf.intercept_[0])
             # Exact linear SHAP relative to standardized training mean (0 in scaled space)
@@ -71,7 +78,13 @@ class XAIExplainer:
 
         explainer = self.explainers.get(model_type)
         if explainer is not None and not isinstance(explainer, str):
-            shap_values = explainer.shap_values(X)
+            with warnings.catch_warnings():
+                warnings.filterwarnings(
+                    "ignore",
+                    message=".*TreeExplainer shap values output has changed.*",
+                    category=UserWarning,
+                )
+                shap_values = explainer.shap_values(X_df)
             if isinstance(shap_values, list) and len(shap_values) > 1:
                 mat = np.asarray(shap_values[1], dtype=float)
             elif isinstance(shap_values, np.ndarray) and shap_values.ndim == 3:
@@ -82,7 +95,7 @@ class XAIExplainer:
             base_margin = float(ev[1] if isinstance(ev, (list, np.ndarray)) and len(ev) > 1 else (ev[0] if isinstance(ev, (list, np.ndarray)) else ev))
             return mat, base_margin
 
-        return np.zeros((X.shape[0], len(FEATURE_NAMES)), dtype=float), 0.0
+        return np.zeros((X_df.shape[0], len(FEATURE_NAMES)), dtype=float), 0.0
 
     def _compute_global_importance(self, model_type: str, model: Any) -> List[Tuple[str, float]]:
         """Computes dynamic mean(|SHAP|) across training background samples."""
@@ -114,12 +127,13 @@ class XAIExplainer:
 
         model = trainer_instance.models.get(model_type)
         features_array = np.array([[float(feature_dict.get(k, 0.0)) for k in FEATURE_NAMES]])
+        features_df = to_feature_df(features_array)
 
         if model is None:
             return self._fallback_explanation(feature_dict)
 
         # Predict probability
-        prob = float(model.predict_proba(features_array)[0, 1])
+        prob = float(model.predict_proba(features_df)[0, 1])
 
         # Risk Category & Recommendation
         if prob < 0.12:

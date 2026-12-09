@@ -43,6 +43,11 @@ venv/
 backend/data/qa_temp/
 data/qa_temp/
 **/qa_temp/
+backend/data/qa_evidence/run_*.json
+data/qa_evidence/run_*.json
+e2e-results*.json
+frontend/e2e-results*.json
+artifacts/*-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]*.joblib
 
 # OS files
 .DS_Store
