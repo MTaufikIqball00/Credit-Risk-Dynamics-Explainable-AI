@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { api } from '../api/client';
 import { useToast } from '../components/ToastProvider';
+import { RiskGauge } from '../components/RiskGauge';
 import { CreditAssessment, SyntheticCustomer } from '../types';
 import { ShieldAlert, Play, CheckCircle2, AlertTriangle, ArrowRight, UserCheck, RefreshCw } from 'lucide-react';
 import { Modal } from '../components/Modal';
@@ -31,6 +32,10 @@ export const CreditAssessmentPage: React.FC<CreditAssessmentPageProps> = ({
   const [overrideDecision, setOverrideDecision] = useState('CAUTION_FLAGGED');
   const [justification, setJustification] = useState('');
   const [submittingReview, setSubmittingReview] = useState(false);
+
+  // Interactive Policy Cutoff Simulator (non-destructive research sensitivity)
+  const [approveCutoffPct, setApproveCutoffPct] = useState<number>(12);
+  const [cautionCutoffPct, setCautionCutoffPct] = useState<number>(35);
 
   const loadData = async () => {
     try {
@@ -204,53 +209,162 @@ export const CreditAssessmentPage: React.FC<CreditAssessmentPageProps> = ({
               )}
             </div>
 
-            <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
-              <div>
-                <span className="text-[10px] text-slate-500 uppercase tracking-wider">Probability of Default</span>
-                <p className="text-2xl font-extrabold text-white mt-1">
-                  {(activeAssessmentResult.output.probability_of_default * 100).toFixed(1)}%
-                </p>
-                {typeof activeAssessmentResult.output.pd_interval_high === 'number' &&
-                  activeAssessmentResult.output.pd_interval_high > 0 && (
-                    <span className="text-[10px] text-cyan-400">
-                      90% Conformal CI: [{(activeAssessmentResult.output.pd_interval_low * 100).toFixed(1)}% – {(activeAssessmentResult.output.pd_interval_high * 100).toFixed(1)}%]
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-center">
+              <div className="lg:col-span-4">
+                <RiskGauge
+                  pd={activeAssessmentResult.output.probability_of_default}
+                  ciLow={activeAssessmentResult.output.pd_interval_low}
+                  ciHigh={activeAssessmentResult.output.pd_interval_high}
+                  riskCategory={activeAssessmentResult.output.risk_category}
+                />
+              </div>
+              <div className="lg:col-span-8 grid grid-cols-2 gap-4">
+                <div>
+                  <span className="text-[10px] text-slate-500 uppercase tracking-wider">Probability of Default</span>
+                  <p className="text-2xl font-extrabold text-white mt-1">
+                    {(activeAssessmentResult.output.probability_of_default * 100).toFixed(1)}%
+                  </p>
+                  {typeof activeAssessmentResult.output.pd_interval_high === 'number' &&
+                    activeAssessmentResult.output.pd_interval_high > 0 && (
+                      <span className="text-[10px] text-cyan-400">
+                        90% Conformal CI: [{(activeAssessmentResult.output.pd_interval_low * 100).toFixed(1)}% – {(activeAssessmentResult.output.pd_interval_high * 100).toFixed(1)}%]
+                      </span>
+                    )}
+                </div>
+
+                <div>
+                  <span className="text-[10px] text-slate-500 uppercase tracking-wider">Risk Category</span>
+                  <p className="text-base font-bold mt-1">
+                    <span
+                      className={`px-2 py-0.5 rounded text-xs ${
+                        activeAssessmentResult.output.risk_category === 'LOW'
+                          ? 'bg-emerald-500/20 text-emerald-300'
+                          : activeAssessmentResult.output.risk_category === 'MODERATE'
+                          ? 'bg-amber-500/20 text-amber-300'
+                          : 'bg-rose-500/20 text-rose-300'
+                      }`}
+                    >
+                      {activeAssessmentResult.output.risk_category}
                     </span>
-                  )}
-              </div>
+                  </p>
+                </div>
 
-              <div>
-                <span className="text-[10px] text-slate-500 uppercase tracking-wider">Risk Category</span>
-                <p className="text-base font-bold mt-1">
-                  <span
-                    className={`px-2 py-0.5 rounded text-xs ${
-                      activeAssessmentResult.output.risk_category === 'LOW'
-                        ? 'bg-emerald-500/20 text-emerald-300'
-                        : activeAssessmentResult.output.risk_category === 'MODERATE'
-                        ? 'bg-amber-500/20 text-amber-300'
-                        : 'bg-rose-500/20 text-rose-300'
-                    }`}
-                  >
-                    {activeAssessmentResult.output.risk_category}
-                  </span>
-                </p>
-              </div>
+                <div>
+                  <span className="text-[10px] text-slate-500 uppercase tracking-wider">Recommendation</span>
+                  <p className="text-xs font-bold text-slate-200 mt-2">
+                    {activeAssessmentResult.output.recommendation}
+                  </p>
+                </div>
 
-              <div>
-                <span className="text-[10px] text-slate-500 uppercase tracking-wider">Recommendation</span>
-                <p className="text-xs font-bold text-slate-200 mt-2">
-                  {activeAssessmentResult.output.recommendation}
-                </p>
-              </div>
-
-              <div>
-                <span className="text-[10px] text-slate-500 uppercase tracking-wider">Data Completeness</span>
-                <p className="text-sm font-bold text-emerald-400 mt-1">
-                  {(activeAssessmentResult.output.data_completeness * 100).toFixed(0)}%
-                </p>
+                <div>
+                  <span className="text-[10px] text-slate-500 uppercase tracking-wider">Data Completeness</span>
+                  <p className="text-sm font-bold text-emerald-400 mt-1">
+                    {(activeAssessmentResult.output.data_completeness * 100).toFixed(0)}%
+                  </p>
+                </div>
               </div>
             </div>
           </div>
         )}
+      </div>
+
+      {/* Research Policy Threshold Cutoff Simulator */}
+      <div
+        className="bg-slate-900 border border-slate-800 rounded-xl p-5"
+        data-testid="policy-cutoff-simulator"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
+          <div>
+            <h3 className="text-xs font-bold uppercase tracking-wider text-slate-300">
+              Research Policy Cutoff Simulator (Non-Destructive)
+            </h3>
+            <p className="text-[11px] text-slate-500 mt-0.5">
+              Explore how shifting PD decision cutoffs alters Approval vs Manual Review vs Caution volume across {assessments.length} evaluated profiles.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              setApproveCutoffPct(12);
+              setCautionCutoffPct(35);
+            }}
+            className="text-[11px] font-mono px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700"
+          >
+            Reset Defaults (12% / 35%)
+          </button>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4 mb-4">
+          <div className="p-3 rounded-lg bg-slate-950 border border-slate-800">
+            <div className="flex justify-between text-xs font-mono mb-1.5">
+              <span className="text-emerald-400">Auto-Approve Cutoff (PD &lt;)</span>
+              <strong className="text-white">{approveCutoffPct}%</strong>
+            </div>
+            <input
+              type="range"
+              min="5"
+              max="30"
+              step="1"
+              value={approveCutoffPct}
+              onChange={(e) => {
+                const v = Number(e.target.value);
+                setApproveCutoffPct(v);
+                if (v >= cautionCutoffPct) setCautionCutoffPct(Math.min(75, v + 5));
+              }}
+              className="w-full accent-emerald-500"
+            />
+          </div>
+
+          <div className="p-3 rounded-lg bg-slate-950 border border-slate-800">
+            <div className="flex justify-between text-xs font-mono mb-1.5">
+              <span className="text-rose-400">Caution Flag Cutoff (PD &ge;)</span>
+              <strong className="text-white">{cautionCutoffPct}%</strong>
+            </div>
+            <input
+              type="range"
+              min="20"
+              max="75"
+              step="1"
+              value={cautionCutoffPct}
+              onChange={(e) => {
+                const v = Number(e.target.value);
+                setCautionCutoffPct(v);
+                if (v <= approveCutoffPct) setApproveCutoffPct(Math.max(5, v - 5));
+              }}
+              className="w-full accent-rose-500"
+            />
+          </div>
+        </div>
+
+        {(() => {
+          const total = assessments.length;
+          const approved = assessments.filter((a) => a.probability_of_default * 100 < approveCutoffPct).length;
+          const caution = assessments.filter((a) => a.probability_of_default * 100 >= cautionCutoffPct).length;
+          const review = Math.max(0, total - approved - caution);
+          const pct = (n: number) => (total > 0 ? ((n / total) * 100).toFixed(1) : '0.0');
+          return (
+            <div className="grid grid-cols-3 gap-3 font-mono text-xs">
+              <div className="p-3 rounded-lg bg-emerald-500/10 border border-emerald-500/25">
+                <span className="text-[10px] text-emerald-400 uppercase">Approve Supported</span>
+                <p className="text-lg font-bold text-white mt-0.5">
+                  {approved} <span className="text-xs text-emerald-300">({pct(approved)}%)</span>
+                </p>
+              </div>
+              <div className="p-3 rounded-lg bg-amber-500/10 border border-amber-500/25">
+                <span className="text-[10px] text-amber-400 uppercase">Manual Review</span>
+                <p className="text-lg font-bold text-white mt-0.5">
+                  {review} <span className="text-xs text-amber-300">({pct(review)}%)</span>
+                </p>
+              </div>
+              <div className="p-3 rounded-lg bg-rose-500/10 border border-rose-500/25">
+                <span className="text-[10px] text-rose-400 uppercase">Caution Flagged</span>
+                <p className="text-lg font-bold text-white mt-0.5">
+                  {caution} <span className="text-xs text-rose-300">({pct(caution)}%)</span>
+                </p>
+              </div>
+            </div>
+          );
+        })()}
       </div>
 
       {/* Assessments History Table */}
