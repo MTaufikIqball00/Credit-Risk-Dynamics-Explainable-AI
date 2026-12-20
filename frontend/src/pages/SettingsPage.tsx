@@ -1,26 +1,58 @@
 import React, { useEffect, useState } from 'react';
-import { api } from '../api/client';
-import { Settings, ShieldCheck, Terminal, Server, RefreshCw, CheckCircle, Database, AlertCircle } from 'lucide-react';
+import { api, getActiveRole, getConnectionMode } from '../api/client';
+import { Settings, ShieldCheck, RefreshCw, CheckCircle, Download, Shield } from 'lucide-react';
+import { useToast } from '../components/ToastProvider';
 
 export const SettingsPage: React.FC = () => {
+  const { notify } = useToast();
   const [health, setHealth] = useState<any>(null);
   const [loading, setLoading] = useState(true);
+  const [pingMs, setPingMs] = useState<number | null>(null);
 
-  const loadHealth = async () => {
+  const loadHealth = async (showToast = false) => {
     try {
       setLoading(true);
+      const t0 = performance.now();
       const res = await api.getHealth();
+      const elapsed = Math.round(performance.now() - t0);
       setHealth(res);
-    } catch (e) {
-      console.error(e);
+      setPingMs(elapsed);
+      if (showToast) {
+        notify('Health Check Passed', 'success', `Responded in ${elapsed} ms (${getConnectionMode().toUpperCase()} mode).`);
+      }
+    } catch (e: any) {
+      if (showToast) notify('Health Check Failed', 'error', e.message);
     } finally {
       setLoading(false);
     }
   };
 
   useEffect(() => {
-    loadHealth();
+    loadHealth(false);
   }, []);
+
+  const exportDiagnostics = () => {
+    const bundle = {
+      exported_at: new Date().toISOString(),
+      connection_mode: getConnectionMode(),
+      active_rbac_role: getActiveRole(),
+      health_ping_ms: pingMs,
+      ports: { frontend: 3240, rust_backend: 8240, python_ml: 8241 },
+      health_response: health,
+    };
+    const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'system_diagnostics.json';
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    notify('Diagnostics Exported', 'success', 'Downloaded system_diagnostics.json');
+  };
+
+  const currentRole = getActiveRole();
 
   return (
     <div className="space-y-6">
@@ -37,13 +69,29 @@ export const SettingsPage: React.FC = () => {
           </p>
         </div>
 
-        <button
-          onClick={loadHealth}
-          className="p-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-400 hover:text-slate-200 shrink-0"
-          title="Refresh Health"
-        >
-          <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
-        </button>
+        <div className="flex items-center gap-2 shrink-0">
+          {pingMs !== null && (
+            <span className="px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-[11px] font-mono text-emerald-400">
+              Ping: {pingMs} ms
+            </span>
+          )}
+          <button
+            type="button"
+            onClick={exportDiagnostics}
+            data-testid="export-diagnostics-btn"
+            className="px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-mono inline-flex items-center gap-1.5"
+          >
+            <Download className="w-3.5 h-3.5 text-brand-400" />
+            Diagnostics JSON
+          </button>
+          <button
+            onClick={() => loadHealth(true)}
+            className="p-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-400 hover:text-slate-200"
+            title="Re-Run Health Ping"
+          >
+            <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
+          </button>
+        </div>
       </div>
 
       {/* Port Configuration Cards */}
@@ -116,6 +164,62 @@ export const SettingsPage: React.FC = () => {
           </div>
         </div>
       )}
+
+      {/* RBAC Governance Permission Matrix */}
+      <div className="bg-slate-900 border border-slate-800 rounded-xl p-5" data-testid="rbac-matrix">
+        <h3 className="text-xs font-bold uppercase tracking-wider text-slate-300 mb-3 flex items-center gap-2">
+          <Shield className="w-4 h-4 text-brand-400" />
+          Controlled Research RBAC Permission Matrix (Header: X-Research-Role)
+        </h3>
+        <div className="overflow-x-auto">
+          <table className="w-full text-left text-xs font-mono">
+            <thead>
+              <tr className="border-b border-slate-800 text-slate-400">
+                <th className="pb-2.5 font-semibold">Research Role</th>
+                <th className="pb-2.5 font-semibold text-center">Underwriter OVERRIDE</th>
+                <th className="pb-2.5 font-semibold text-center">Champion Promotion</th>
+                <th className="pb-2.5 font-semibold text-center">QA Remediation Decision</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-800/60 text-slate-300">
+              {[
+                { role: 'Senior Underwriter', ov: true, promo: false, qa: false },
+                { role: 'Model Validator', ov: false, promo: true, qa: false },
+                { role: 'QA Auditor', ov: false, promo: false, qa: true },
+              ].map((r) => (
+                <tr
+                  key={r.role}
+                  className={currentRole === r.role ? 'bg-brand-600/10' : 'hover:bg-slate-800/30'}
+                >
+                  <td className="py-2.5 font-bold text-white flex items-center gap-2">
+                    {r.role}
+                    {currentRole === r.role && (
+                      <span className="text-[9px] px-1.5 py-0.5 rounded bg-brand-500/20 text-brand-300">
+                        ACTIVE
+                      </span>
+                    )}
+                  </td>
+                  <td className="py-2.5 text-center">
+                    <span className={r.ov ? 'text-emerald-400 font-bold' : 'text-slate-600'}>
+                      {r.ov ? 'ALLOWED' : '403 FORBIDDEN'}
+                    </span>
+                  </td>
+                  <td className="py-2.5 text-center">
+                    <span className={r.promo ? 'text-emerald-400 font-bold' : 'text-slate-600'}>
+                      {r.promo ? 'ALLOWED' : '403 FORBIDDEN'}
+                    </span>
+                  </td>
+                  <td className="py-2.5 text-center">
+                    <span className={r.qa ? 'text-emerald-400 font-bold' : 'text-slate-600'}>
+                      {r.qa ? 'ALLOWED' : '403 FORBIDDEN'}
+                    </span>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </div>
 
       {/* Governance & Disclaimers */}
       <div className="bg-slate-900 border border-slate-800 rounded-xl p-5">
