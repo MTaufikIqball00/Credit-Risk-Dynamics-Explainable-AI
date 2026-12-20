@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { Sidebar, NavItemKey } from './components/Sidebar';
 import { Header } from './components/Header';
 import { ErrorBoundary } from './components/ErrorBoundary';
+import { CommandPalette } from './components/CommandPalette';
 import { OverviewPage } from './pages/OverviewPage';
 import { SyntheticLabPage } from './pages/SyntheticLabPage';
 import { CustomerExplorerPage } from './pages/CustomerExplorerPage';
@@ -51,6 +52,9 @@ export const App: React.FC = () => {
   const [currentNav, setCurrentNav] = useState<NavItemKey>(resolveNavFromLocation);
   const [assessmentCustId, setAssessmentCustId] = useState<string>('');
   const [xaiAssessmentId, setXaiAssessmentId] = useState<string>('');
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(false);
+  const [mobileNavOpen, setMobileNavOpen] = useState<boolean>(false);
+  const [cmdOpen, setCmdOpen] = useState<boolean>(false);
 
   const navigateTo = useCallback((next: NavItemKey) => {
     setCurrentNav(next);
@@ -64,8 +68,18 @@ export const App: React.FC = () => {
     const onPopState = () => {
       setCurrentNav(resolveNavFromLocation());
     };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setCmdOpen((prev) => !prev);
+      }
+    };
     window.addEventListener('popstate', onPopState);
-    return () => window.removeEventListener('popstate', onPopState);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('popstate', onPopState);
+      window.removeEventListener('keydown', onKeyDown);
+    };
   }, []);
 
   const titles: Record<NavItemKey, { title: string; subtitle: string }> = {
@@ -141,7 +155,14 @@ export const App: React.FC = () => {
     <ErrorBoundary>
       <div className="flex h-screen w-screen overflow-hidden bg-slate-950 text-slate-100">
         {/* Sidebar */}
-        <Sidebar currentNav={currentNav} onSelectNav={navigateTo} />
+        <Sidebar
+          currentNav={currentNav}
+          onSelectNav={navigateTo}
+          collapsed={sidebarCollapsed}
+          onToggleCollapse={() => setSidebarCollapsed((c) => !c)}
+          mobileOpen={mobileNavOpen}
+          onCloseMobile={() => setMobileNavOpen(false)}
+        />
 
         {/* Main Content Area */}
         <div className="flex-1 flex flex-col min-w-0 overflow-hidden">
@@ -149,6 +170,8 @@ export const App: React.FC = () => {
           <Header
             pageTitle={titles[currentNav].title}
             pageSubtitle={titles[currentNav].subtitle}
+            onOpenCommandPalette={() => setCmdOpen(true)}
+            onOpenMobileNav={() => setMobileNavOpen(true)}
           />
 
           {/* Scrollable Page Body */}
@@ -182,6 +205,12 @@ export const App: React.FC = () => {
             {currentNav === 'settings' && <SettingsPage />}
           </main>
         </div>
+
+        <CommandPalette
+          open={cmdOpen}
+          onClose={() => setCmdOpen(false)}
+          onNavigate={navigateTo}
+        />
       </div>
     </ErrorBoundary>
   );
