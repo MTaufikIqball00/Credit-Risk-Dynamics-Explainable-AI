@@ -10,15 +10,21 @@ import {
   Database,
   Play,
   BarChart3,
+  Search,
+  Download,
 } from 'lucide-react';
+import { useToast } from '../components/ToastProvider';
 
 export const FeatureEngineeringPage: React.FC = () => {
+  const { notify } = useToast();
   const [customers, setCustomers] = useState<SyntheticCustomer[]>([]);
   const [snapshots, setSnapshots] = useState<FeatureSnapshot[]>([]);
   const [selectedCustomerId, setSelectedCustomerId] = useState<string>('');
   const [computing, setComputing] = useState(false);
   const [loading, setLoading] = useState(true);
   const [computeMsg, setComputeMsg] = useState<string | null>(null);
+  const [featureQuery, setFeatureQuery] = useState('');
+  const [categoryFilter, setCategoryFilter] = useState('ALL');
 
   const loadData = async () => {
     try {
@@ -50,20 +56,52 @@ export const FeatureEngineeringPage: React.FC = () => {
       setComputing(true);
       setComputeMsg(null);
       const res = await api.computeFeatures(selectedCustomerId);
-      setComputeMsg(
-        `Computed feature snapshot ${res.feature_snapshot?.id?.slice(0, 8) || 'new'} (version: ${
-          res.feature_snapshot?.feature_version || 'v2.1.0-clean'
-        }).`
-      );
+      const msg = `Computed feature snapshot ${res.feature_snapshot?.id?.slice(0, 8) || 'new'} (version: ${
+        res.feature_snapshot?.feature_version || 'v2.1.0-clean'
+      }).`;
+      setComputeMsg(msg);
+      notify('Feature Snapshot Computed', 'success', msg);
       await loadData();
     } catch (e: any) {
       setComputeMsg(`Error computing features: ${e.message}`);
+      notify('Feature Computation Failed', 'error', e.message);
     } finally {
       setComputing(false);
     }
   };
 
   const catalogEntries = Object.entries(FEATURE_CATALOG_DEFINITIONS);
+  const uniqueCategories = Array.from(new Set(catalogEntries.map(([, m]) => m.category)));
+  const filteredCatalog = catalogEntries.filter(([name, meta]) => {
+    const matchesCat = categoryFilter === 'ALL' || meta.category === categoryFilter;
+    const q = featureQuery.trim().toLowerCase();
+    const matchesQuery =
+      !q ||
+      name.toLowerCase().includes(q) ||
+      meta.formula.toLowerCase().includes(q) ||
+      meta.category.toLowerCase().includes(q) ||
+      meta.missing_policy.toLowerCase().includes(q);
+    return matchesCat && matchesQuery;
+  });
+
+  const exportSchemaJson = () => {
+    const payload = {
+      schema_version: 'v2.1.0-clean',
+      leakage_protected: true,
+      feature_count: catalogEntries.length,
+      features: FEATURE_CATALOG_DEFINITIONS,
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'feature_schema_v2.json';
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    notify('Feature Schema Exported', 'success', 'Downloaded feature_schema_v2.json');
+  };
 
   // Aggregate key behavioral indicators across the 8 official profiles
   const profileMap = new Map<
@@ -155,15 +193,55 @@ export const FeatureEngineeringPage: React.FC = () => {
       </div>
 
       {/* 12-Feature Mathematical Specification Table */}
-      <div className="bg-slate-900 border border-slate-800 rounded-xl p-5">
-        <div className="flex items-center justify-between mb-4">
+      <div className="bg-slate-900 border border-slate-800 rounded-xl p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
           <h3 className="text-xs font-bold uppercase tracking-wider text-slate-300 flex items-center gap-2">
             <Database className="w-4 h-4 text-cyan-400" />
-            12-Feature Mathematical Dictionary & Missing-Value Policies
+            12-Feature Mathematical Dictionary &amp; Missing-Value Policies ({filteredCatalog.length}/{catalogEntries.length})
           </h3>
-          <span className="text-[11px] font-mono text-emerald-400">
-            utility_regularity_score empty fallback = neutral_0.5
-          </span>
+          <div className="flex items-center gap-3">
+            <span className="text-[11px] font-mono text-emerald-400 hidden lg:inline">
+              utility_regularity_score empty fallback = neutral_0.5
+            </span>
+            <button
+              type="button"
+              onClick={exportSchemaJson}
+              data-testid="export-feature-schema-btn"
+              className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-[11px] font-mono inline-flex items-center gap-1.5"
+            >
+              <Download className="w-3.5 h-3.5 text-cyan-400" />
+              Export Schema JSON
+            </button>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-3">
+          <div className="relative flex-1 min-w-[200px]">
+            <Search className="w-3.5 h-3.5 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
+            <input
+              type="text"
+              value={featureQuery}
+              onChange={(e) => setFeatureQuery(e.target.value)}
+              placeholder="Filter features by name, formula, or missing policy..."
+              className="w-full bg-slate-950 border border-slate-800 rounded-lg pl-8 pr-3 py-1.5 text-xs text-white placeholder-slate-600 font-mono focus:outline-none focus:border-cyan-500"
+            />
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-mono">
+            {['ALL', ...uniqueCategories].map((cat) => (
+              <button
+                key={cat}
+                type="button"
+                onClick={() => setCategoryFilter(cat)}
+                className={`px-2.5 py-1 rounded-lg border transition-colors ${
+                  categoryFilter === cat
+                    ? 'bg-cyan-500/20 border-cyan-500/40 text-cyan-300 font-bold'
+                    : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                {cat}
+              </button>
+            ))}
+          </div>
         </div>
 
         <div className="overflow-x-auto">
@@ -178,7 +256,7 @@ export const FeatureEngineeringPage: React.FC = () => {
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-800/60 text-slate-300">
-              {catalogEntries.map(([name, meta]) => (
+              {filteredCatalog.map(([name, meta]) => (
                 <tr key={name} className="hover:bg-slate-800/30">
                   <td className="py-2.5 font-bold text-cyan-300">{name}</td>
                   <td className="py-2.5 font-sans text-slate-400">{meta.category}</td>
