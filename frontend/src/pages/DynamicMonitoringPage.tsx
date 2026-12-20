@@ -1,9 +1,11 @@
 import React, { useEffect, useState } from 'react';
 import { api } from '../api/client';
+import { useToast } from '../components/ToastProvider';
 import { Activity, Play, TrendingUp, AlertTriangle, ShieldCheck, RefreshCw, BarChart2, Layers } from 'lucide-react';
 import { SyntheticCustomer } from '../types';
 
 export const DynamicMonitoringPage: React.FC = () => {
+  const { notify } = useToast();
   const [customers, setCustomers] = useState<SyntheticCustomer[]>([]);
   const [selectedCustomerId, setSelectedCustomerId] = useState('');
   const [eventType, setEventType] = useState('INCOME_DROP');
@@ -70,9 +72,14 @@ export const DynamicMonitoringPage: React.FC = () => {
         magnitude_pct: magnitudePct,
       });
       setLastReassessment(res);
+      notify(
+        `Shock Simulated (${eventType})`,
+        'warning',
+        `PD shifted to ${(res.reassessment.new_pd * 100).toFixed(1)}% (${res.severity} ALERT)`
+      );
       loadTimeline(selectedCustomerId);
     } catch (err: any) {
-      alert(`Simulation Error: ${err.message}`);
+      notify('Simulation Failed', 'error', err.message);
     } finally {
       setSimulating(false);
     }
@@ -89,8 +96,13 @@ export const DynamicMonitoringPage: React.FC = () => {
         base_ead_idr: baseEadIdr,
       });
       setStressResult(res);
+      notify(
+        'IFRS-9 Portfolio Stress Completed',
+        'success',
+        `ECL Uplift: ${res.ifrs9_ecl.ecl_delta_pct >= 0 ? '+' : ''}${res.ifrs9_ecl.ecl_delta_pct}% across ${res.portfolio_size} customers`
+      );
     } catch (err: any) {
-      alert(`Stress Test Error: ${err.message}`);
+      notify('Stress Test Failed', 'error', err.message);
     } finally {
       setRunningStress(false);
     }

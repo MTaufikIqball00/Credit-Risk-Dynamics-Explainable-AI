@@ -1,9 +1,11 @@
 import React, { useEffect, useState } from 'react';
 import { api } from '../api/client';
+import { useToast } from '../components/ToastProvider';
 import { GitCompare, Award, CheckCircle2, TrendingUp, AlertCircle, BarChart3, Download, FileText } from 'lucide-react';
 import { exportModelComparisonCsv, exportModelComparisonLatex } from '../utils/researchExport';
 
 export const ModelComparisonPage: React.FC = () => {
+  const { notify } = useToast();
   const [data, setData] = useState<any>(null);
   const [loading, setLoading] = useState(true);
   const [activatingId, setActivatingId] = useState<string | null>(null);
@@ -31,10 +33,12 @@ export const ModelComparisonPage: React.FC = () => {
       setActivatingId(targetId);
       setPromoMsg('');
       const res = await api.activateModel(targetId);
-      setPromoMsg(`Promoted ${res?.active_champion?.version_tag || model.model_name} to active Champion.`);
+      const label = res?.active_champion?.version_tag || model.model_name;
+      setPromoMsg(`Promoted ${label} to active Champion.`);
+      notify('Champion Model Promoted', 'success', `${label} is now the active scoring model.`);
       await loadComparison();
     } catch (e: any) {
-      alert(`Promotion Error: ${e.message}`);
+      notify('Promotion Blocked', 'error', e.message);
     } finally {
       setActivatingId(null);
     }

@@ -1,9 +1,11 @@
 import React, { useEffect, useState } from 'react';
 import { api } from '../api/client';
+import { useToast } from '../components/ToastProvider';
 import { Scale, ShieldCheck, AlertTriangle, Info, CheckCircle2, Play, RefreshCw, Download, FileText } from 'lucide-react';
 import { exportFairnessCsv, exportFairnessLatex } from '../utils/researchExport';
 
 export const FairnessValidationPage: React.FC = () => {
+  const { notify } = useToast();
   const [report, setReport] = useState<any>(null);
   const [loading, setLoading] = useState(true);
   const [evaluatingAll, setEvaluatingAll] = useState(false);
@@ -29,8 +31,9 @@ export const FairnessValidationPage: React.FC = () => {
       setEvaluatingAll(true);
       const res = await api.evaluateAllFairnessCohorts();
       setReport(res);
+      notify('Fairness Cohorts Evaluated', 'success', 'All 3 synthetic research cohorts audited.');
     } catch (e: any) {
-      alert(`Cohort evaluation error: ${e.message}`);
+      notify('Cohort Evaluation Failed', 'error', e.message);
     } finally {
       setEvaluatingAll(false);
     }

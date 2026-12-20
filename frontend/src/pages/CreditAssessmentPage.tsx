@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { api } from '../api/client';
+import { useToast } from '../components/ToastProvider';
 import { CreditAssessment, SyntheticCustomer } from '../types';
 import { ShieldAlert, Play, CheckCircle2, AlertTriangle, ArrowRight, UserCheck, RefreshCw } from 'lucide-react';
 import { Modal } from '../components/Modal';
@@ -14,6 +15,7 @@ export const CreditAssessmentPage: React.FC<CreditAssessmentPageProps> = ({
   initialCustomerId,
   onNavigateToXai,
 }) => {
+  const { notify } = useToast();
   const [customers, setCustomers] = useState<SyntheticCustomer[]>([]);
   const [selectedCustomerId, setSelectedCustomerId] = useState<string>(initialCustomerId || '');
   const [assessments, setAssessments] = useState<CreditAssessment[]>([]);
@@ -67,9 +69,14 @@ export const CreditAssessmentPage: React.FC<CreditAssessmentPageProps> = ({
       setEvaluating(true);
       const res = await api.evaluateCustomer(selectedCustomerId);
       setActiveAssessmentResult(res);
+      notify(
+        'Credit Assessment Completed',
+        'success',
+        `PD: ${(res.output.probability_of_default * 100).toFixed(1)}% (${res.output.risk_category})`
+      );
       loadData();
     } catch (e: any) {
-      alert(`Assessment Error: ${e.message}`);
+      notify('Assessment Failed', 'error', e.message);
     } finally {
       setEvaluating(false);
     }
@@ -78,7 +85,7 @@ export const CreditAssessmentPage: React.FC<CreditAssessmentPageProps> = ({
   const handleReviewSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!justification.trim()) {
-      alert('Mandatory justification note required for audit compliance.');
+      notify('Justification Required', 'warning', 'Mandatory justification note required for audit compliance.');
       return;
     }
 
@@ -92,9 +99,10 @@ export const CreditAssessmentPage: React.FC<CreditAssessmentPageProps> = ({
       });
       setReviewModalOpen(false);
       setJustification('');
+      notify('Underwriter Review Recorded', 'success', `Action ${reviewAction} persisted to audit trail.`);
       loadData();
     } catch (e: any) {
-      alert(`Review Error: ${e.message}`);
+      notify('Review Rejected', 'error', e.message);
     } finally {
       setSubmittingReview(false);
     }

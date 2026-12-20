@@ -3,6 +3,7 @@ import { Sidebar, NavItemKey } from './components/Sidebar';
 import { Header } from './components/Header';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { CommandPalette } from './components/CommandPalette';
+import { ToastProvider } from './components/ToastProvider';
 import { OverviewPage } from './pages/OverviewPage';
 import { SyntheticLabPage } from './pages/SyntheticLabPage';
 import { CustomerExplorerPage } from './pages/CustomerExplorerPage';
@@ -153,7 +154,8 @@ export const App: React.FC = () => {
 
   return (
     <ErrorBoundary>
-      <div className="flex h-screen w-screen overflow-hidden bg-slate-950 text-slate-100">
+      <ToastProvider>
+        <div className="flex h-screen w-screen overflow-hidden bg-slate-950 text-slate-100">
         {/* Sidebar */}
         <Sidebar
           currentNav={currentNav}
@@ -211,7 +213,8 @@ export const App: React.FC = () => {
           onClose={() => setCmdOpen(false)}
           onNavigate={navigateTo}
         />
-      </div>
+        </div>
+      </ToastProvider>
     </ErrorBoundary>
   );
 };

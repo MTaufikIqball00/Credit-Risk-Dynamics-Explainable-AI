@@ -20,8 +20,10 @@ import {
   Layers,
 } from 'lucide-react';
 import { api, generateShowcaseQaReport, isShowcaseMode, subscribeConnectionMode } from '../api/client';
+import { useToast } from '../components/ToastProvider';
 
 export const QaAuditDashboardPage: React.FC = () => {
+  const { notify } = useToast();
   const [overview, setOverview] = useState<any>(null);
   const [runs, setRuns] = useState<any[]>([]);
   const [selectedRunId, setSelectedRunId] = useState<string>('');
@@ -181,8 +183,9 @@ export const QaAuditDashboardPage: React.FC = () => {
         setSelectedRunId(res.run_id);
       }
       await loadAll(false);
+      notify('QA Suite Enqueued', 'info', `Suite '${mode}' queued for isolated execution.`);
     } catch (e: any) {
-      alert(e.message || 'Could not enqueue QA run');
+      notify('QA Trigger Failed', 'error', e.message || 'Could not enqueue QA run');
     } finally {
       setTriggering(false);
     }
@@ -192,8 +195,9 @@ export const QaAuditDashboardPage: React.FC = () => {
     try {
       await api.cancelQaRun(runId);
       await loadAll(true);
+      notify('QA Run Cancelled', 'warning', `Run ${runId.slice(0, 8)} cancelled.`);
     } catch (e: any) {
-      alert(e.message);
+      notify('Cancel Failed', 'error', e.message);
     }
   };
 
@@ -204,8 +208,9 @@ export const QaAuditDashboardPage: React.FC = () => {
         setSelectedRunId(res.run_id);
       }
       await loadAll(false);
+      notify('QA Run Retried', 'info', `Re-queued run ${res.run_id?.slice(0, 8) || ''}.`);
     } catch (e: any) {
-      alert(e.message);
+      notify('Retry Failed', 'error', e.message);
     }
   };
 
@@ -225,9 +230,10 @@ export const QaAuditDashboardPage: React.FC = () => {
         remediation_status: res.remediation_status,
         reviewer_decision_notes: remediationRationale,
       });
+      notify('Remediation Recorded', 'success', `Status updated to ${res.remediation_status}.`);
       await loadAll(true);
     } catch (e: any) {
-      alert(e.message);
+      notify('Remediation Blocked', 'error', e.message);
     }
   };
 
@@ -239,9 +245,10 @@ export const QaAuditDashboardPage: React.FC = () => {
         interval_seconds: sched.interval_seconds,
         suite_mode: sched.suite_mode,
       });
+      notify('Schedule Updated', 'info', `${sched.suite_mode} ${sched.enabled !== 1 ? 'enabled' : 'paused'}.`);
       await loadAll(true);
     } catch (e: any) {
-      alert(e.message);
+      notify('Schedule Update Failed', 'error', e.message);
     }
   };
 
@@ -250,8 +257,9 @@ export const QaAuditDashboardPage: React.FC = () => {
     try {
       const res = await api.compareQaRuns(compareBaseId, compareTargetId);
       setComparisonResult(res);
+      notify('Run Comparison Ready', 'success', 'Diff matrix computed across baseline and target runs.');
     } catch (e: any) {
-      alert(e.message);
+      notify('Comparison Failed', 'error', e.message);
     }
   };
 

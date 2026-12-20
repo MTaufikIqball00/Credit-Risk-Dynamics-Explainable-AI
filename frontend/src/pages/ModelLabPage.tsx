@@ -1,8 +1,10 @@
 import React, { useState } from 'react';
 import { api } from '../api/client';
+import { useToast } from '../components/ToastProvider';
 import { Cpu, Play, CheckCircle2, BarChart3, Sliders, RefreshCw } from 'lucide-react';
 
 export const ModelLabPage: React.FC = () => {
+  const { notify } = useToast();
   const [algorithm, setAlgorithm] = useState<'LightGBM' | 'XGBoost' | 'Baseline_LogReg'>('LightGBM');
   const [learningRate, setLearningRate] = useState(0.05);
   const [nEstimators, setNEstimators] = useState(100);
@@ -29,8 +31,9 @@ export const ModelLabPage: React.FC = () => {
         },
       });
       setResult(res);
+      notify('Model Trained & Serialized', 'success', `${res.version_tag} (ROC-AUC: ${res.evaluation?.roc_auc})`);
     } catch (err: any) {
-      alert(`Training Error: ${err.message}`);
+      notify('Training Failed', 'error', err.message);
     } finally {
       setTraining(false);
     }
@@ -42,8 +45,9 @@ export const ModelLabPage: React.FC = () => {
       setPromoting(true);
       await api.activateModel(result.model_version_id);
       setPromotedTag(result.version_tag);
+      notify('Champion Activated', 'success', `${result.version_tag} promoted to Champion.`);
     } catch (err: any) {
-      alert(`Promotion Error: ${err.message}`);
+      notify('Promotion Blocked', 'error', err.message);
     } finally {
       setPromoting(false);
     }
