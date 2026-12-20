@@ -1,8 +1,9 @@
 import React, { useEffect, useState } from 'react';
 import { api } from '../api/client';
 import { SyntheticCustomer } from '../types';
-import { Users, Search, ArrowRight, ShieldAlert, CheckCircle, Clock, Zap } from 'lucide-react';
+import { Search, ArrowRight, ShieldAlert, Download, GitCompare } from 'lucide-react';
 import { Modal } from '../components/Modal';
+import { useToast } from '../components/ToastProvider';
 
 interface CustomerExplorerPageProps {
   onSelectCustomerForAssessment?: (customerId: string) => void;
@@ -11,6 +12,7 @@ interface CustomerExplorerPageProps {
 export const CustomerExplorerPage: React.FC<CustomerExplorerPageProps> = ({
   onSelectCustomerForAssessment,
 }) => {
+  const { notify } = useToast();
   const [customers, setCustomers] = useState<SyntheticCustomer[]>([]);
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState('');
@@ -18,6 +20,8 @@ export const CustomerExplorerPage: React.FC<CustomerExplorerPageProps> = ({
   const [cohortFilter, setCohortFilter] = useState('ALL');
   const [selectedCustDetail, setSelectedCustDetail] = useState<any>(null);
   const [detailLoading, setDetailLoading] = useState(false);
+  const [compareIds, setCompareIds] = useState<string[]>([]);
+  const [compareOpen, setCompareOpen] = useState(false);
 
   const loadCustomers = async () => {
     try {
@@ -56,6 +60,68 @@ export const CustomerExplorerPage: React.FC<CustomerExplorerPageProps> = ({
       setDetailLoading(false);
     }
   };
+
+  const toggleCompare = (id: string) => {
+    setCompareIds((prev) => {
+      if (prev.includes(id)) return prev.filter((x) => x !== id);
+      if (prev.length >= 2) {
+        return [prev[1], id];
+      }
+      return [...prev, id];
+    });
+  };
+
+  const exportCustomersCsv = () => {
+    if (customers.length === 0) {
+      notify('Nothing to Export', 'warning', 'No customers match the current filter.');
+      return;
+    }
+    const header = 'Customer Code,Profile,Employment,Monthly Income (IDR),Monthly Expenses (IDR),Credit Obligations (IDR),Cohort,Ground Truth Default';
+    const esc = (v: any) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+    const rows = customers.map((c) =>
+      [
+        esc(c.customer_code),
+        esc(c.simulation_profile),
+        esc(c.employment_type),
+        Math.round(c.monthly_income),
+        Math.round(c.stated_monthly_expenses),
+        Math.round(c.credit_obligation_amount),
+        esc(c.synthetic_cohort),
+        c.is_defaulted === 1 ? 'DEFAULTED' : 'NON-DEFAULT',
+      ].join(',')
+    );
+    const blob = new Blob([[header, ...rows].join('\n')], { type: 'text/csv;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = 'synthetic_customers_filtered.csv';
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    notify('Portfolio CSV Exported', 'success', `Exported ${customers.length} synthetic customer profiles.`);
+  };
+
+  const comparedCustomers = compareIds
+    .map((id) => customers.find((c) => c.id === id))
+    .filter(Boolean) as SyntheticCustomer[];
+
+  const avgIncome =
+    customers.length > 0
+      ? customers.reduce((acc, c) => acc + (Number(c.monthly_income) || 0), 0) / customers.length
+      : 0;
+  const avgExpRatio =
+    customers.length > 0
+      ? customers.reduce(
+          (acc, c) =>
+            acc + (c.monthly_income > 0 ? c.stated_monthly_expenses / c.monthly_income : 0),
+          0
+        ) / customers.length
+      : 0;
+  const filteredDefaultRate =
+    customers.length > 0
+      ? (customers.filter((c) => c.is_defaulted === 1).length / customers.length) * 100
+      : 0;
 
   return (
     <div className="space-y-6">
@@ -107,6 +173,56 @@ export const CustomerExplorerPage: React.FC<CustomerExplorerPageProps> = ({
             <option value="Group_B">Group_B (Audit 2)</option>
             <option value="Group_C">Group_C (Audit 3)</option>
           </select>
+
+          <button
+            type="button"
+            data-testid="compare-customers-btn"
+            disabled={comparedCustomers.length < 2}
+            onClick={() => setCompareOpen(true)}
+            className="px-3 py-2 rounded-lg bg-indigo-600/20 hover:bg-indigo-600/35 disabled:opacity-40 border border-indigo-500/40 text-indigo-300 text-xs font-mono flex items-center gap-1.5 shrink-0"
+          >
+            <GitCompare className="w-3.5 h-3.5" />
+            Compare ({comparedCustomers.length}/2)
+          </button>
+
+          <button
+            type="button"
+            data-testid="export-customers-csv-btn"
+            onClick={exportCustomersCsv}
+            className="px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-mono flex items-center gap-1.5 shrink-0"
+          >
+            <Download className="w-3.5 h-3.5 text-emerald-400" />
+            CSV
+          </button>
+        </div>
+      </div>
+
+      {/* Filtered Cohort KPI Summary Ribbon */}
+      <div
+        className="grid grid-cols-2 md:grid-cols-4 gap-3 font-mono text-xs"
+        data-testid="customer-kpi-ribbon"
+      >
+        <div className="bg-slate-900 border border-slate-800 rounded-xl p-3.5">
+          <span className="text-[10px] text-slate-500 uppercase">Filtered Profiles</span>
+          <p className="text-lg font-extrabold text-white mt-0.5">{customers.length}</p>
+        </div>
+        <div className="bg-slate-900 border border-slate-800 rounded-xl p-3.5">
+          <span className="text-[10px] text-slate-500 uppercase">Avg Monthly Income</span>
+          <p className="text-lg font-extrabold text-emerald-400 mt-0.5">
+            Rp {Math.round(avgIncome).toLocaleString()}
+          </p>
+        </div>
+        <div className="bg-slate-900 border border-slate-800 rounded-xl p-3.5">
+          <span className="text-[10px] text-slate-500 uppercase">Avg Expense Ratio</span>
+          <p className="text-lg font-extrabold text-amber-300 mt-0.5">
+            {(avgExpRatio * 100).toFixed(1)}%
+          </p>
+        </div>
+        <div className="bg-slate-900 border border-slate-800 rounded-xl p-3.5">
+          <span className="text-[10px] text-slate-500 uppercase">Observed Default Rate</span>
+          <p className="text-lg font-extrabold text-rose-400 mt-0.5">
+            {filteredDefaultRate.toFixed(1)}%
+          </p>
         </div>
       </div>
 
@@ -116,6 +232,7 @@ export const CustomerExplorerPage: React.FC<CustomerExplorerPageProps> = ({
           <table className="w-full text-left text-xs font-mono">
             <thead>
               <tr className="border-b border-slate-800 text-slate-400">
+                <th className="pb-3 font-semibold w-8">Cmp</th>
                 <th className="pb-3 font-semibold">Code</th>
                 <th className="pb-3 font-semibold">Simulation Profile</th>
                 <th className="pb-3 font-semibold">Employment</th>
@@ -130,6 +247,15 @@ export const CustomerExplorerPage: React.FC<CustomerExplorerPageProps> = ({
             <tbody className="divide-y divide-slate-800/60 text-slate-300">
               {customers.map((c) => (
                 <tr key={c.id} className="hover:bg-slate-800/30">
+                  <td className="py-3">
+                    <input
+                      type="checkbox"
+                      aria-label={`Compare ${c.customer_code}`}
+                      checked={compareIds.includes(c.id)}
+                      onChange={() => toggleCompare(c.id)}
+                      className="accent-indigo-500 cursor-pointer"
+                    />
+                  </td>
                   <td className="py-3 font-bold text-white flex items-center gap-2">
                     <span className="w-1.5 h-1.5 rounded-full bg-brand-400"></span>
                     {c.customer_code}
@@ -181,6 +307,74 @@ export const CustomerExplorerPage: React.FC<CustomerExplorerPageProps> = ({
       </div>
 
       {/* Customer 360 Detail Modal */}
+      <Modal
+        isOpen={compareOpen && comparedCustomers.length === 2}
+        onClose={() => setCompareOpen(false)}
+        title="Side-by-Side Synthetic Profile Comparison"
+        subtitle="Compare financial ratios, obligations, and ground-truth risk across two synthetic customers."
+      >
+        {comparedCustomers.length === 2 && (
+          <div className="space-y-4 font-mono text-xs" data-testid="customer-compare-modal">
+            <div className="grid grid-cols-3 gap-3 border-b border-slate-800 pb-2 text-slate-400">
+              <span>Metric</span>
+              <span className="text-brand-300 font-bold">{comparedCustomers[0].customer_code}</span>
+              <span className="text-indigo-300 font-bold">{comparedCustomers[1].customer_code}</span>
+            </div>
+            {[
+              {
+                label: 'Simulation Profile',
+                a: comparedCustomers[0].simulation_profile,
+                b: comparedCustomers[1].simulation_profile,
+              },
+              {
+                label: 'Research Cohort',
+                a: comparedCustomers[0].synthetic_cohort,
+                b: comparedCustomers[1].synthetic_cohort,
+              },
+              {
+                label: 'Monthly Income',
+                a: `Rp ${Math.round(comparedCustomers[0].monthly_income).toLocaleString()}`,
+                b: `Rp ${Math.round(comparedCustomers[1].monthly_income).toLocaleString()}`,
+              },
+              {
+                label: 'Monthly Expenses',
+                a: `Rp ${Math.round(comparedCustomers[0].stated_monthly_expenses).toLocaleString()}`,
+                b: `Rp ${Math.round(comparedCustomers[1].stated_monthly_expenses).toLocaleString()}`,
+              },
+              {
+                label: 'Credit Obligations',
+                a: `Rp ${Math.round(comparedCustomers[0].credit_obligation_amount).toLocaleString()}`,
+                b: `Rp ${Math.round(comparedCustomers[1].credit_obligation_amount).toLocaleString()}`,
+              },
+              {
+                label: 'Expense / Income',
+                a: `${((comparedCustomers[0].stated_monthly_expenses / Math.max(1, comparedCustomers[0].monthly_income)) * 100).toFixed(1)}%`,
+                b: `${((comparedCustomers[1].stated_monthly_expenses / Math.max(1, comparedCustomers[1].monthly_income)) * 100).toFixed(1)}%`,
+              },
+              {
+                label: 'Net Cash Flow',
+                a: `Rp ${Math.round(comparedCustomers[0].monthly_income - comparedCustomers[0].stated_monthly_expenses).toLocaleString()}`,
+                b: `Rp ${Math.round(comparedCustomers[1].monthly_income - comparedCustomers[1].stated_monthly_expenses).toLocaleString()}`,
+              },
+              {
+                label: 'Ground Truth',
+                a: comparedCustomers[0].is_defaulted === 1 ? 'DEFAULTED' : 'NON-DEFAULT',
+                b: comparedCustomers[1].is_defaulted === 1 ? 'DEFAULTED' : 'NON-DEFAULT',
+              },
+            ].map((row) => (
+              <div
+                key={row.label}
+                className="grid grid-cols-3 gap-3 p-2.5 rounded-lg bg-slate-950 border border-slate-800"
+              >
+                <span className="text-slate-400 font-sans">{row.label}</span>
+                <span className="text-white font-semibold">{row.a}</span>
+                <span className="text-white font-semibold">{row.b}</span>
+              </div>
+            ))}
+          </div>
+        )}
+      </Modal>
+
       <Modal
         isOpen={!!selectedCustDetail}
         onClose={() => setSelectedCustDetail(null)}
