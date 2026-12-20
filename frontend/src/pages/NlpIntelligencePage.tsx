@@ -1,11 +1,28 @@
 import React, { useEffect, useState } from 'react';
 import { api } from '../api/client';
-import { MessageSquareText, Sparkles, Send, CheckCircle2, AlertTriangle, Layers, BarChart2 } from 'lucide-react';
+import { useToast } from '../components/ToastProvider';
+import { MessageSquareText, Sparkles, Send, Layers, BarChart2, ListChecks, Download, AlertTriangle } from 'lucide-react';
 
 export const NlpIntelligencePage: React.FC = () => {
+  const { notify } = useToast();
   const [inputText, setInputText] = useState('GAJI BULANAN PT MANDIRI SEJAHTERA');
   const [singleResult, setSingleResult] = useState<any>(null);
   const [loadingSingle, setLoadingSingle] = useState(false);
+
+  // Batch classification & Low-Confidence Queue state
+  const [batchInput, setBatchInput] = useState(
+    [
+      'GAJI BULANAN PT MANDIRI SEJAHTERA',
+      'TAGIHAN LISTRIK PLN BULANAN',
+      'ANGSURAN KPR BANK BTN CICILAN',
+      'BELANJA SUPERINDO HYPERMART',
+      'NETFLIX DIGITAL SUBSCRIPTION',
+      'UNKNOWN TRANSFER CODE 99120',
+    ].join('\n')
+  );
+  const [batchResults, setBatchResults] = useState<any[]>([]);
+  const [loadingBatch, setLoadingBatch] = useState(false);
+  const [onlyLowConfidence, setOnlyLowConfidence] = useState(false);
 
   const [models, setModels] = useState<any[]>([]);
   const [evalData, setEvalData] = useState<any>(null);
@@ -41,10 +58,62 @@ export const NlpIntelligencePage: React.FC = () => {
         setSingleResult(res.predictions[0]);
       }
     } catch (err: any) {
-      console.error(err);
+      notify('Classification Error', 'error', err.message);
     } finally {
       setLoadingSingle(false);
     }
+  };
+
+  const handleBatchClassify = async () => {
+    const lines = batchInput
+      .split('\n')
+      .map((l) => l.trim())
+      .filter((l) => l.length > 0);
+    if (lines.length === 0) {
+      notify('Empty Batch', 'warning', 'Enter at least one transaction narrative per line.');
+      return;
+    }
+    try {
+      setLoadingBatch(true);
+      const res = await api.classifyNlp(lines);
+      const preds = res.predictions || [];
+      setBatchResults(preds);
+      const lowCnt = preds.filter((p: any) => p.is_low_confidence).length;
+      notify(
+        'Batch NLP Classification Complete',
+        'success',
+        `Classified ${preds.length} narratives (${lowCnt} flagged for low-confidence review).`
+      );
+    } catch (err: any) {
+      notify('Batch Classification Failed', 'error', err.message);
+    } finally {
+      setLoadingBatch(false);
+    }
+  };
+
+  const exportBatchCsv = () => {
+    if (batchResults.length === 0) return;
+    const header = 'Narrative,Predicted Category,Confidence,Low Confidence Flag,Model';
+    const rows = batchResults.map((p) => {
+      const esc = (v: any) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+      return [
+        esc(p.text),
+        esc(p.category),
+        (Number(p.confidence || 0) * 100).toFixed(2) + '%',
+        p.is_low_confidence ? 'LOW_CONFIDENCE' : 'HIGH_CONFIDENCE',
+        esc(p.model_name || 'TF-IDF-WordChar-Logistic'),
+      ].join(',');
+    });
+    const blob = new Blob([[header, ...rows].join('\n')], { type: 'text/csv;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'nlp_batch_classifications.csv';
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    notify('CSV Exported', 'info', 'Saved nlp_batch_classifications.csv');
   };
 
   const sampleQueries = [
@@ -163,6 +232,107 @@ export const NlpIntelligencePage: React.FC = () => {
                 </p>
               </div>
             </div>
+          </div>
+        )}
+      </div>
+
+      {/* Batch Classification & Low-Confidence Review Queue */}
+      <div
+        className="bg-slate-900 border border-slate-800 rounded-xl p-5 space-y-4"
+        data-testid="nlp-batch-panel"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h3 className="text-xs font-bold uppercase tracking-wider text-slate-300 flex items-center gap-2">
+              <ListChecks className="w-4 h-4 text-cyan-400" />
+              Batch Narrative Classifier &amp; Low-Confidence Review Queue (&lt;65%)
+            </h3>
+            <p className="text-[11px] text-slate-400 mt-0.5">
+              Paste one Indonesian or English banking description per line to classify in batch and isolate ambiguous narratives.
+            </p>
+          </div>
+          <div className="flex items-center gap-2">
+            {batchResults.length > 0 && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => setOnlyLowConfidence((v) => !v)}
+                  className={`px-2.5 py-1.5 rounded-lg text-[11px] font-mono border transition-colors flex items-center gap-1.5 ${
+                    onlyLowConfidence
+                      ? 'bg-amber-500/20 border-amber-500/40 text-amber-300'
+                      : 'bg-slate-950 border-slate-700 text-slate-300 hover:bg-slate-800'
+                  }`}
+                >
+                  <AlertTriangle className="w-3.5 h-3.5" />
+                  Low-Conf Only ({batchResults.filter((p) => p.is_low_confidence).length})
+                </button>
+                <button
+                  type="button"
+                  onClick={exportBatchCsv}
+                  className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-[11px] font-mono flex items-center gap-1.5"
+                >
+                  <Download className="w-3.5 h-3.5 text-emerald-400" />
+                  Export CSV
+                </button>
+              </>
+            )}
+            <button
+              type="button"
+              data-testid="run-nlp-batch-btn"
+              disabled={loadingBatch}
+              onClick={handleBatchClassify}
+              className="px-4 py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-white text-xs font-semibold flex items-center gap-1.5 shadow-sm"
+            >
+              <Send className="w-3.5 h-3.5" />
+              {loadingBatch ? 'Classifying Batch...' : 'Classify Batch'}
+            </button>
+          </div>
+        </div>
+
+        <textarea
+          rows={4}
+          value={batchInput}
+          onChange={(e) => setBatchInput(e.target.value)}
+          placeholder="One transaction narrative per line..."
+          className="w-full bg-slate-950 border border-slate-800 rounded-lg p-3 text-xs text-slate-200 font-mono focus:outline-none focus:border-cyan-500"
+        />
+
+        {batchResults.length > 0 && (
+          <div className="overflow-x-auto" data-testid="nlp-batch-results">
+            <table className="w-full text-left text-xs font-mono">
+              <thead>
+                <tr className="border-b border-slate-800 text-slate-400">
+                  <th className="pb-2.5 font-semibold">Transaction Narrative</th>
+                  <th className="pb-2.5 font-semibold">Predicted Category</th>
+                  <th className="pb-2.5 font-semibold text-right">Confidence</th>
+                  <th className="pb-2.5 font-semibold text-center">Queue Status</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-800/60 text-slate-300">
+                {batchResults
+                  .filter((r) => (!onlyLowConfidence ? true : r.is_low_confidence))
+                  .map((r, idx) => (
+                    <tr key={idx} className="hover:bg-slate-800/30">
+                      <td className="py-2 text-white">{r.text}</td>
+                      <td className="py-2 text-indigo-300 font-semibold">{r.category}</td>
+                      <td className="py-2 text-right text-emerald-400">
+                        {(Number(r.confidence || 0) * 100).toFixed(1)}%
+                      </td>
+                      <td className="py-2 text-center">
+                        {r.is_low_confidence ? (
+                          <span className="px-2 py-0.5 rounded bg-amber-500/20 text-amber-300 text-[10px] font-bold">
+                            REVIEW QUEUE
+                          </span>
+                        ) : (
+                          <span className="px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300 text-[10px] font-bold">
+                            AUTO-TAGGED
+                          </span>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+              </tbody>
+            </table>
           </div>
         )}
       </div>
